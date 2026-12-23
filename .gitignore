@@ -1,0 +1,3 @@
+/target
+# Signing keys must never be committed. The .pub file is fine.
+*.key

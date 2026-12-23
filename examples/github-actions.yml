@@ -1,0 +1,42 @@
+# Reference CI gate: verify the approved skills/MCP tree on every PR.
+# The trust anchor (public key + expected policy) must come from a
+# protected source, not from the PR being checked: commit the .pub file
+# and policy on the default branch, protect them with CODEOWNERS, and
+# never put the private signing key in a PR job.
+name: kancil-guard
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Build from a pinned release/tag of kancil-guard, or install a
+      # checksummed release binary. Do not build from the PR tree.
+      - name: Build kancil-guard (pinned)
+        run: |
+          git clone --depth 1 --branch v0.1.0 https://github.com/jacksonsaifudin/kancil-guard /tmp/kancil-guard
+          cargo build --release --locked --manifest-path /tmp/kancil-guard/Cargo.toml
+      # Freshness pin: set KANCIL_GUARD_MIN_GENERATION in a protected
+      # environment (or as a repository variable only admins can edit),
+      # never from the PR, and bump it whenever a new generation is
+      # approved. Without it, an old tree plus its old signed lock
+      # would verify together. --expect-digest <64-hex> pins one exact
+      # lock instead. Do not use --state here: the runner is ephemeral,
+      # so the high-water mark would reset every run.
+      - name: Verify approved tree
+        env:
+          MIN_GENERATION: ${{ vars.KANCIL_GUARD_MIN_GENERATION }}
+        run: |
+          args=(
+            verify
+            --lock skills.lock
+            --require-signature
+            --pubkey kancil-guard.key.pub
+            --preset balanced
+          )
+          if [ -n "$MIN_GENERATION" ]; then
+            args+=(--min-generation "$MIN_GENERATION")
+          fi
+          /tmp/kancil-guard/target/release/kancil-guard "${args[@]}"

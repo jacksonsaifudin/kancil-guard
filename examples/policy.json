@@ -1,0 +1,23 @@
+{
+    "allow": [
+        {
+            "path": "legacy/SKILL.md",
+            "rule": "network.plain-http"
+        }
+    ],
+    "deny_at_or_above": "high",
+    "deny_permissions": [
+        "secret-access",
+        "persistence"
+    ],
+    "deny_rules": [
+        "exfil.*",
+        "injection.*",
+        "mcp.unpinned-remote-code",
+        "network.plain-http"
+    ],
+    "deny_unscanned": true,
+    "fail_on": "medium",
+    "name": "team",
+    "require_signature": true
+}

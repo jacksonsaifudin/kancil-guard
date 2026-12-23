@@ -1,0 +1,10 @@
+title = "kancil-guard"
+
+[extend]
+useDefault = true
+
+# Test fixtures contain deliberately fake secrets to prove redaction.
+[allowlist]
+paths = [
+  '''tests/.*''',
+]
