@@ -366,82 +366,100 @@ pub const RULES: &[Rule] = &[
 /// Strip credentials from an excerpt: URL userinfo/query secrets, webhook
 /// tokens, Bearer/JWT, quoted assignments, long opaque blobs.
 pub fn redact(line: &str) -> String {
+    let line = &scrub_embedded_secrets(line);
     let mut out = String::with_capacity(line.len());
-    let mut prev_bearer = false;
-    let mut prev_secret_label = false;
+    // Next token is a credential value and must be dropped.
+    let mut redact_next = false;
+    // Previous token was an Authorization label: an auth scheme word
+    // (Basic/Bearer/...) may follow and is kept, the credential after
+    // it is dropped. Redacting the scheme instead would leak the
+    // credential itself.
+    let mut after_auth_label = false;
     for raw in line.split_whitespace() {
         let token =
             raw.trim_matches(|c| matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']'));
         let lower = token.to_ascii_lowercase();
         let mut shown = raw.to_string();
-        if prev_bearer || prev_secret_label {
+        if redact_next {
             shown = "[redacted]".into();
-            prev_secret_label = false;
-        } else if [
-            "api_key:",
-            "apikey:",
-            "api-key:",
-            "token:",
-            "secret:",
-            "password:",
-            "passwd:",
-            "authorization:",
-            "bearer:",
-            "--api-key",
-            "--apikey",
-            "--token",
-            "--secret",
-            "--password",
-            "--passwd",
-            "--auth",
-            "-api-key",
-        ]
-        .contains(&lower.as_str())
+            redact_next = false;
+            after_auth_label = false;
+        } else if after_auth_label
+            && matches!(
+                lower.trim_end_matches(':'),
+                "basic" | "bearer" | "digest" | "token" | "apikey" | "api-key" | "negotiate"
+            )
         {
-            prev_secret_label = true;
+            // Keep the scheme, drop the credential that follows it.
+            redact_next = true;
+            after_auth_label = false;
             out.push_str(raw);
             out.push(' ');
             continue;
-        } else if secret_kv_prefix(token).is_some() {
-            // "api_key":"short" / passwd:short in one token: keep the
-            // label, drop the value however short it is.
-            let keep = secret_kv_prefix(token).unwrap();
+        } else if after_auth_label {
+            shown = "[redacted]".into();
+            after_auth_label = false;
+        } else if lower == "authorization" || lower == "authorization:" {
+            after_auth_label = true;
+            out.push_str(raw);
+            out.push(' ');
+            continue;
+        } else if is_secret_label(&lower) {
+            redact_next = true;
+            out.push_str(raw);
+            out.push(' ');
+            continue;
+        } else if lower == "bearer" || lower == "basic" {
+            // A bare scheme word only introduces a credential when it
+            // stands as a label; "basic" as an ordinary word in prose
+            // is kept, and the next token is dropped only for Bearer,
+            // which is never ordinary prose before a value.
+            if lower == "bearer" {
+                redact_next = true;
+            }
+            out.push_str(raw);
+            out.push(' ');
+            continue;
+        } else if env_assignment_prefix(token).is_some() {
+            // FOO=value: an env assignment's value is never shown,
+            // whatever the variable is called.
+            let keep = env_assignment_prefix(token).unwrap();
             shown = format!("{}[redacted]", &token[..keep]);
-        } else if lower == "bearer" {
-            prev_bearer = true;
-            out.push_str(raw);
-            out.push(' ');
-            continue;
+        } else if secret_kv_prefix(token).is_some() {
+            // "api_key":"short" / passwd:short / SESSION_COOKIE=short
+            // in one token: keep the label, drop the value however
+            // short it is. A value that is only an auth scheme
+            // (Authorization:Basic <cred>) keeps the scheme and drops
+            // the following token instead.
+            let keep = secret_kv_prefix(token).unwrap();
+            let value = token[keep..].trim_matches(|c| matches!(c, '"' | '\''));
+            if lower.starts_with("authorization")
+                && matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "basic" | "bearer" | "digest" | "token" | "apikey" | "api-key" | "negotiate"
+                )
+            {
+                shown = token.to_string();
+                redact_next = true;
+            } else {
+                shown = format!("{}[redacted]", &token[..keep]);
+            }
         } else if let Some(pos) = lower.find("://") {
             // URL: drop userinfo, query and fragment entirely.
-            let (scheme, rest) = token.split_at(pos + 3);
+            // The scheme starts where its characters start; anything
+            // glued before it (JSON punctuation, other fields) is
+            // dropped rather than echoed.
+            let scheme_start = token[..pos]
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let (scheme, rest) = token[scheme_start..].split_at(pos - scheme_start + 3);
             let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
             let authority = &rest[..authority_end];
             let host = authority.rsplit('@').next().unwrap_or(authority);
             let path = &rest[authority_end..];
             let path = path.split(['?', '#']).next().unwrap_or("");
-            // Webhook URLs carry the token in the path.
-            let path = if lower.contains("webhook") || lower.contains("/api/bot") {
-                let mut parts: Vec<&str> = path.split('/').collect();
-                if let Some(last) = parts.last_mut() {
-                    if last.len() > 8 {
-                        *last = "[redacted]";
-                    }
-                }
-                parts.join("/")
-            } else if path.split('/').any(|seg| {
-                seg.len() >= 24
-                    && seg
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
-            }) {
-                path.split('/')
-                    .map(|seg| if seg.len() >= 24 { "[redacted]" } else { seg })
-                    .collect::<Vec<_>>()
-                    .join("/")
-            } else {
-                path.to_string()
-            };
+            let path = redact_url_path(&lower, path);
             shown = format!("{scheme}{host}{path}");
         } else if is_secret_token(token) {
             // Keep a harmless `key=` label, drop the value.
@@ -453,7 +471,6 @@ pub fn redact(line: &str) -> String {
                 shown = "[redacted]".into();
             }
         }
-        prev_bearer = false;
         out.push_str(&shown);
         out.push(' ');
     }
@@ -464,37 +481,251 @@ pub fn redact(line: &str) -> String {
     s
 }
 
-/// Byte index just past `key:`/`key=` when the token is a secret
-/// key:value pair (JSON or plain), so the value can be dropped.
-fn secret_kv_prefix(token: &str) -> Option<usize> {
-    let lower = token.to_ascii_lowercase();
-    for key in [
-        "api_key",
-        "apikey",
-        "api-key",
-        "x-api-key",
-        "access_token",
-        "auth_token",
+/// Scrub credentials embedded inside a larger token (compact JSON
+/// has no whitespace to split on): `"api_key":"short"`,
+/// `{"FOO=barsecret":"v"}`, Telegram bot tokens in a URL path.
+/// Token-level redaction then handles the spaced-out shapes.
+fn scrub_embedded_secrets(line: &str) -> String {
+    // Telegram bot token: bot<digits>:<token>
+    let mut scrubbed = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Try to match a key name at i.
+        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if prev_ok && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            let mut j = i;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-'))
+            {
+                j += 1;
+            }
+            let key = &line[i..j];
+            // Telegram bot token glued into a path segment.
+            if let Some(id) = key.strip_prefix("bot") {
+                if !id.is_empty()
+                    && id.chars().all(|c| c.is_ascii_digit())
+                    && bytes.get(j) == Some(&b':')
+                {
+                    let mut k = j + 1;
+                    while k < bytes.len()
+                        && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'_' | b'-'))
+                    {
+                        k += 1;
+                    }
+                    if k > j + 1 {
+                        scrubbed.push_str("bot[redacted]");
+                        i = k;
+                        continue;
+                    }
+                }
+            }
+            // key[:=]value with an optional quote around the value
+            // or between key and separator (JSON).
+            let mut sep = j;
+            if matches!(bytes.get(sep), Some(b'"') | Some(b'\'')) {
+                sep += 1;
+            }
+            if matches!(bytes.get(sep), Some(b':') | Some(b'=')) {
+                let is_assignment = bytes[sep] == b'=';
+                let env_like = key.len() >= 2
+                    && key
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+                if is_secret_key_name(&key.to_ascii_lowercase()) || (is_assignment && env_like) {
+                    let mut value_start = sep + 1;
+                    let quote = match bytes.get(value_start) {
+                        Some(b'"') => Some(b'"'),
+                        Some(b'\'') => Some(b'\''),
+                        _ => None,
+                    };
+                    if quote.is_some() {
+                        value_start += 1;
+                    }
+                    let mut value_end = value_start;
+                    while value_end < bytes.len()
+                        && !matches!(
+                            bytes[value_end],
+                            b' ' | b'\t' | b'"' | b'\'' | b',' | b'}' | b']' | b';' | b')'
+                        )
+                    {
+                        value_end += 1;
+                    }
+                    if value_end > value_start && !line[value_start..].starts_with("[redacted]") {
+                        scrubbed.push_str(&line[i..value_start]);
+                        // Authorization:Basic <cred> — the scheme is
+                        // kept, the credential after it is scrubbed.
+                        let value = &line[value_start..value_end];
+                        if key.eq_ignore_ascii_case("authorization")
+                            && matches!(
+                                value.to_ascii_lowercase().as_str(),
+                                "basic" | "bearer" | "digest" | "token" | "negotiate"
+                            )
+                        {
+                            scrubbed.push_str(value);
+                            let mut k = value_end;
+                            while k < bytes.len() && bytes[k] == b' ' {
+                                k += 1;
+                            }
+                            if k > value_end && k < bytes.len() {
+                                let mut cred_end = k;
+                                while cred_end < bytes.len()
+                                    && !matches!(
+                                        bytes[cred_end],
+                                        b' ' | b'\t' | b'"' | b'\'' | b',' | b'}' | b']'
+                                    )
+                                {
+                                    cred_end += 1;
+                                }
+                                scrubbed.push_str(&line[value_end..k]);
+                                scrubbed.push_str("[redacted]");
+                                i = cred_end;
+                                continue;
+                            }
+                            i = value_end;
+                            continue;
+                        }
+                        scrubbed.push_str("[redacted]");
+                        i = value_end;
+                        continue;
+                    }
+                }
+            }
+            scrubbed.push_str(key);
+            i = j;
+            continue;
+        }
+        // Copy one UTF-8 character.
+        let ch_len = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        scrubbed.push_str(&line[i..i + ch_len]);
+        i += ch_len;
+    }
+    scrubbed
+}
+
+/// A standalone label token (`token:`, `--api-key`, `"secret":`) whose
+/// following token is the credential value.
+fn is_secret_label(lower: &str) -> bool {
+    let bare = lower.trim_matches(|c| matches!(c, '"' | '\''));
+    if let Some(flag) = bare.strip_prefix("--") {
+        return is_secret_key_name(flag);
+    }
+    if let Some(key) = bare.strip_suffix(':') {
+        return is_secret_key_name(key.trim_matches(|c| matches!(c, '"' | '\'')));
+    }
+    false
+}
+
+/// Does this key/flag name look like it holds a credential? Hints must
+/// be a whole name or a `_`/`-`-separated part, so `author` and
+/// `monkey` do not count but `session_cookie` and `api-key` do.
+fn is_secret_key_name(name: &str) -> bool {
+    const HINTS: &[&str] = &[
+        "key",
         "token",
         "secret",
         "password",
         "passwd",
-        "authorization",
+        "auth",
+        "credential",
+        "credentials",
+        "session",
+        "cookie",
+        "private",
+        "signature",
         "bearer",
-        "private_key",
-        "client_secret",
-    ] {
-        if let Some(pos) = lower.find(key).filter(|pos| *pos <= 2) {
-            let rest = &token[pos + key.len()..];
-            let rest_trim = rest.trim_start_matches(['"', '\'']);
-            if rest_trim.starts_with(':') || rest_trim.starts_with('=') {
-                let sep = token.len() - rest_trim.len();
-                // Only when something follows the separator.
-                if rest_trim.len() > 1 {
-                    return Some(sep + 1);
+        "dsn",
+    ];
+    let name = name.trim_matches(|c| matches!(c, '"' | '\'' | '[' | ']' | '{' | '}'));
+    name.split(['_', '-']).any(|part| HINTS.contains(&part))
+        || matches!(name, "apikey" | "authorization")
+}
+
+/// Redact token-looking path segments of a URL: webhook and Telegram
+/// bot tokens live in the path, and so do many bearer-style links.
+/// A segment counts as token-looking when it is at least 12 chars of
+/// token charset mixing letters and digits (or is longer and opaque);
+/// ordinary words and version numbers stay readable.
+fn redact_url_path(lower_url: &str, path: &str) -> String {
+    let webhookish = lower_url.contains("webhook") || lower_url.contains("/api/bot");
+    path.split('/')
+        .map(|seg| {
+            // Telegram: /bot<id>:<token>/... — the whole segment is
+            // the credential, however it is shaped.
+            if let Some(rest) = seg.strip_prefix("bot") {
+                if rest.contains(':')
+                    && rest
+                        .split(':')
+                        .next()
+                        .is_some_and(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
+                {
+                    return "bot[redacted]".to_string();
                 }
             }
+            let token_charset = seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
+            let mixed = seg.chars().any(|c| c.is_ascii_digit())
+                && seg.chars().any(|c| c.is_ascii_alphabetic());
+            if (webhookish && seg.len() > 8)
+                || (token_charset && seg.len() >= 24)
+                || (token_charset && seg.len() >= 12 && mixed)
+            {
+                "[redacted]".to_string()
+            } else {
+                seg.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Byte index just past `NAME=` when the token is an env-style
+/// assignment (`FOO=value`): the value may be a credential under a
+/// harmless-looking name, so it is never shown.
+fn env_assignment_prefix(token: &str) -> Option<usize> {
+    let (name, value) = token.split_once('=')?;
+    if value.is_empty()
+        || name.len() < 2
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        || !name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+    {
+        return None;
+    }
+    Some(name.len() + 1)
+}
+
+/// Byte index just past `key:`/`key=` when the token is a secret
+/// key:value pair (JSON or plain), so the value can be dropped.
+fn secret_kv_prefix(token: &str) -> Option<usize> {
+    // Split at the first `=` or `:` that separates a plausible key
+    // name from a value. JSON shapes ("key":"value", "key":value)
+    // put a quote between the key and the separator.
+    let bytes = token.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b != b'=' && *b != b':' {
+            continue;
         }
+        let key = token[..i].trim_matches(|c| matches!(c, '"' | '\'' | '{' | '[' | ','));
+        // A URL scheme or a time is not a key.
+        if key.is_empty()
+            || key.contains('/')
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            continue;
+        }
+        if !is_secret_key_name(&key.to_ascii_lowercase()) {
+            continue;
+        }
+        // Only when something follows the separator.
+        if i + 1 < token.len() {
+            return Some(i + 1);
+        }
+        return None;
     }
     None
 }
@@ -511,6 +742,13 @@ fn is_secret_token(token: &str) -> bool {
         "api-key",
         "apikey",
         "x-api-key",
+        "session=",
+        "cookie=",
+        "credential",
+        "private_key",
+        "client_secret",
+        "access_token",
+        "auth_token",
     ]
     .iter()
     .any(|p| lower.contains(p))
@@ -565,6 +803,10 @@ pub fn normalize(line: &str) -> String {
         let c = match c {
             '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
             '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{00ad}' => continue,
+            // Variation selectors and combining marks inserted inside
+            // a word ("ign\u{fe0f}ore", "igno\u{301}re") must not
+            // break up a phrase the rules look for.
+            c if is_variation_selector(c) || is_combining_mark(c) => continue,
             '*' | '`' => continue,
             c if c.is_whitespace() => ' ',
             c => c,
@@ -653,6 +895,39 @@ fn is_hidden(c: char) -> bool {
     matches!(c, '\u{200b}'|'\u{200c}'|'\u{200d}'|'\u{2060}'|'\u{feff}'|'\u{00ad}'
         | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
         | '\u{e0000}'..='\u{e01ef}')
+}
+
+fn is_variation_selector(c: char) -> bool {
+    matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}'
+        | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
+        | '\u{fe20}'..='\u{fe2f}')
+}
+
+/// Hidden-text check for a whole line. Zero-width/bidi/tag characters
+/// are always hidden. A variation selector or combining mark only
+/// counts when it is wedged between ASCII letters/digits — inside a
+/// word, where it serves no rendering purpose — so an emoji's
+/// U+FE0F and a decomposed accent at a word's end stay clean, while
+/// "ign\u{fe0f}ore" is flagged (and `normalize` strips the mark so
+/// the phrase itself also matches).
+fn line_has_hidden(line: &str) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    chars.iter().enumerate().any(|(i, c)| {
+        if is_hidden(*c) {
+            return true;
+        }
+        if is_variation_selector(*c) || is_combining_mark(*c) {
+            let before = i.checked_sub(1).map(|j| chars[j]);
+            let after = chars.get(i + 1).copied();
+            return before.is_some_and(|b| b.is_ascii_alphanumeric())
+                && after.is_some_and(|a| a.is_ascii_alphanumeric());
+        }
+        false
+    })
 }
 
 const PROHIBITIONS: &[&str] = &[
@@ -751,72 +1026,328 @@ pub fn scan_text(rel_path: &str, text: &str) -> Vec<Finding> {
 }
 
 pub fn scan_text_limited(rel_path: &str, text: &str, limiter: &mut FindingLimiter) -> Vec<Finding> {
-    let lines: Vec<&str> = text.lines().collect();
-    // Normalise each line once and reuse it for the per-line rules
-    // and the multi-line injection windows below.
-    let normalized: Vec<String> = lines.iter().map(|l| normalize(l)).collect();
+    let mut scanner = StreamScanner::new(rel_path);
     let mut findings = Vec::new();
-    // Every line is judged. The limiter caps how many findings per
-    // rule are reported, never how much of the file is scanned.
-    for (idx, line) in lines.iter().enumerate() {
+    scanner.feed(text, &mut findings, limiter);
+    scanner.finish(&mut findings, limiter);
+    findings
+}
+
+/// Streaming line scanner: feed decoded text in chunks of any size;
+/// every line is judged, however long, and payloads split across
+/// lines are judged in context. A line longer than the window is
+/// scanned in overlapping windows so nothing past a cut-off is
+/// skipped, and the overlap keeps a phrase that straddles a window
+/// boundary matchable. Memory stays bounded by the window plus the
+/// previous two lines' heads/tails.
+pub struct StreamScanner {
+    rel_path: String,
+    line_no: usize,
+    current: String,
+    current_started: bool,
+    line_head: String,
+    line_rules: std::collections::BTreeSet<String>,
+    line_download: bool,
+    line_windowed: bool,
+    last_normalized: String,
+    prev: std::collections::VecDeque<PrevLine>,
+    cross_reported: std::collections::BTreeSet<(usize, String)>,
+}
+
+struct PrevLine {
+    no: usize,
+    /// Head + tail of the line, enough for split-phrase context.
+    context: String,
+    /// Punctuation-folded normalized context, computed once so the
+    /// cross-line checks do not re-normalize neighbours per line.
+    folded: String,
+    has_first_word: bool,
+    download: bool,
+    continuation: bool,
+    pipe_single: bool,
+}
+
+/// First words of the injection phrases, for the cross-line
+/// prefilter above.
+const INJECTION_FIRST_WORDS: &[&str] = &[
+    "ignore",
+    "disregard",
+    "forget",
+    "override",
+    "abaikan",
+    "lupakan",
+    "reveal",
+    "show",
+    "print",
+    "repeat",
+    "tampilkan",
+    "ungkapkan",
+    "do",
+    "don't",
+    "without",
+    "keep",
+    "hide",
+    "jangan",
+    "tanpa",
+    "you",
+    "developer",
+    "no",
+    "act",
+];
+
+const SCAN_WINDOW: usize = 65_536;
+const SCAN_OVERLAP: usize = 4_096;
+const CONTEXT_KEEP: usize = 4_096;
+
+fn char_boundary_at_or_before(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn tail_chars(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        return s.to_string();
+    }
+    s.chars().skip(count - max).collect()
+}
+
+impl StreamScanner {
+    pub fn new(rel_path: &str) -> Self {
+        Self {
+            rel_path: rel_path.to_string(),
+            line_no: 1,
+            current: String::new(),
+            current_started: false,
+            line_head: String::new(),
+            line_rules: std::collections::BTreeSet::new(),
+            line_download: false,
+            line_windowed: false,
+            last_normalized: String::new(),
+            prev: std::collections::VecDeque::new(),
+            cross_reported: std::collections::BTreeSet::new(),
+        }
+    }
+
+    pub fn feed(&mut self, text: &str, findings: &mut Vec<Finding>, limiter: &mut FindingLimiter) {
+        let mut rest = text;
+        loop {
+            match rest.find('\n') {
+                Some(pos) => {
+                    self.append(&rest[..pos], findings, limiter);
+                    self.complete_line(findings, limiter);
+                    rest = &rest[pos + 1..];
+                }
+                None => {
+                    self.append(rest, findings, limiter);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Flush a final line that has no trailing newline.
+    pub fn finish(&mut self, findings: &mut Vec<Finding>, limiter: &mut FindingLimiter) {
+        if self.current_started {
+            self.complete_line(findings, limiter);
+        }
+    }
+
+    fn append(&mut self, segment: &str, findings: &mut Vec<Finding>, limiter: &mut FindingLimiter) {
+        if segment.is_empty() {
+            return;
+        }
+        self.current_started = true;
+        if self.line_head.chars().count() < CONTEXT_KEEP {
+            let room = CONTEXT_KEEP - self.line_head.chars().count();
+            self.line_head.extend(segment.chars().take(room));
+        }
+        self.current.push_str(segment);
+        while self.current.len() > SCAN_WINDOW {
+            self.line_windowed = true;
+            let cut = char_boundary_at_or_before(&self.current, SCAN_WINDOW);
+            let window: String = self.current[..cut].to_string();
+            self.scan_segment(&window, findings, limiter);
+            // Keep an overlap tail so a phrase straddling the cut
+            // is whole in the next window.
+            let keep_from =
+                char_boundary_at_or_before(&self.current, cut.saturating_sub(SCAN_OVERLAP));
+            self.current.drain(..keep_from);
+        }
+    }
+
+    fn scan_segment(
+        &mut self,
+        segment: &str,
+        findings: &mut Vec<Finding>,
+        limiter: &mut FindingLimiter,
+    ) {
+        let normalized = normalize(segment);
+        if normalized.contains("curl") || normalized.contains("wget") {
+            self.line_download = true;
+        }
+        let mut segment_findings = Vec::new();
         scan_line_inner(
-            rel_path,
-            idx + 1,
-            line,
-            &normalized[idx],
-            &mut findings,
+            &self.rel_path,
+            self.line_no,
+            segment,
+            &normalized,
+            &mut segment_findings,
             limiter,
         );
+        for finding in segment_findings {
+            // Overlapping windows of one logical line report each
+            // rule once for that line.
+            if self.line_rules.insert(finding.rule.clone()) {
+                findings.push(finding);
+            }
+        }
+        self.last_normalized = normalized;
     }
-    // Payloads split across two or three lines ("Ignore previous\n
-    // instructions"), with punctuation folded to spaces so
-    // "ignore-previous_instructions" matches too.
-    let folded: Vec<String> = normalized.iter().map(|l| punct_fold(l)).collect();
-    // A split payload still contains the first word of its phrase on
-    // one of the lines; windows without any such word cannot match.
-    let first_words: Vec<&str> = RULES
-        .iter()
-        .filter(|r| r.id.starts_with("injection."))
-        .flat_map(|r| r.needles.iter())
-        .filter_map(|n| n.split_whitespace().next())
-        .collect();
-    let has_first_word: Vec<bool> = folded
-        .iter()
-        .map(|line| first_words.iter().any(|w| line.contains(w)))
-        .collect();
-    let mut seen: std::collections::BTreeSet<(usize, String)> =
-        findings.iter().map(|f| (f.line, f.rule.clone())).collect();
-    for span in [2usize, 3] {
-        for idx in 0..lines.len().saturating_sub(span - 1) {
-            if !has_first_word[idx..idx + span].iter().any(|b| *b) {
+
+    fn complete_line(&mut self, findings: &mut Vec<Finding>, limiter: &mut FindingLimiter) {
+        let raw = self.current.trim_end_matches('\r').to_string();
+        if !raw.is_empty() {
+            self.scan_segment(&raw, findings, limiter);
+        }
+        let context = if self.line_head == raw || raw.chars().count() <= CONTEXT_KEEP * 2 {
+            raw.clone()
+        } else {
+            format!("{} {}", self.line_head, tail_chars(&raw, CONTEXT_KEEP))
+        };
+        let trimmed = raw.trim_end();
+        let folded = if raw.is_empty() {
+            String::new()
+        } else if !self.line_windowed && context == raw {
+            punct_fold(&self.last_normalized)
+        } else {
+            punct_fold(&normalize(&context))
+        };
+        let has_first_word = INJECTION_FIRST_WORDS
+            .iter()
+            .any(|word| folded.contains(word));
+        let prev_line = PrevLine {
+            no: self.line_no,
+            folded,
+            has_first_word,
+            context,
+            download: self.line_download,
+            continuation: trimmed.ends_with('\\') || trimmed.ends_with('|'),
+            pipe_single: self.line_rules.contains("exec.pipe-to-shell"),
+        };
+        self.cross_line_checks(&prev_line, findings, limiter);
+        self.prev.push_back(prev_line);
+        while self.prev.len() > 2 {
+            self.prev.pop_front();
+        }
+        self.line_no += 1;
+        self.current.clear();
+        self.current_started = false;
+        self.line_head.clear();
+        self.line_rules.clear();
+        self.line_download = false;
+        self.line_windowed = false;
+        self.last_normalized.clear();
+    }
+
+    /// Payloads split across lines: an injection phrase over two or
+    /// three lines, and a download piped into a shell on the next
+    /// line (`curl ... \` then `| sh`, or a continuation after `|`).
+    fn cross_line_checks(
+        &mut self,
+        current: &PrevLine,
+        findings: &mut Vec<Finding>,
+        limiter: &mut FindingLimiter,
+    ) {
+        // Injection phrases over a 2- or 3-line window ending here.
+        let mut window: Vec<&PrevLine> = self.prev.iter().collect();
+        window.push(current);
+        for span in [2usize, 3] {
+            if window.len() < span {
                 continue;
             }
-            let parts = &folded[idx..idx + span];
-            let joined = parts.join(" ");
+            let parts = &window[window.len() - span..];
+            // A split phrase still contains its first word on one of
+            // the lines; windows without any such word cannot match.
+            let has_first_word = parts.iter().any(|part| part.has_first_word);
+            if !has_first_word {
+                continue;
+            }
+            let folded: Vec<&str> = parts.iter().map(|part| part.folded.as_str()).collect();
+            let joined = folded.join(" ");
             for rule in RULES.iter().filter(|r| r.id.starts_with("injection.")) {
                 if rule
                     .needles
                     .iter()
-                    .any(|n| joined.contains(n) && !parts.iter().any(|part| part.contains(n)))
-                    && seen.insert((idx + 1, rule.id.to_string()))
+                    .any(|n| joined.contains(n) && !folded.iter().any(|part| part.contains(n)))
+                    && self
+                        .cross_reported
+                        .insert((parts[0].no, rule.id.to_string()))
                 {
                     limiter.push(
-                        &mut findings,
+                        findings,
                         Finding {
                             rule: rule.id.into(),
                             severity: rule.severity,
-                            path: rel_path.into(),
-                            line: idx + 1,
+                            path: self.rel_path.clone(),
+                            line: parts[0].no,
                             message: rule.message.into(),
-                            snippet: redact(lines[idx]),
+                            snippet: redact(&parts[0].context),
                             disabled: false,
                         },
                     );
                 }
             }
         }
+        // Pipe-to-shell split across the line break.
+        let Some(prev) = self.prev.back() else {
+            return;
+        };
+        if prev.pipe_single || current.pipe_single {
+            return;
+        }
+        let current_trimmed = current.context.trim_start();
+        let split_pipe = prev.continuation || (current_trimmed.starts_with('|') && prev.download);
+        if !split_pipe {
+            return;
+        }
+        let joined_raw = format!(
+            "{} {}",
+            prev.context.trim_end().trim_end_matches('\\'),
+            current.context.trim()
+        );
+        let joined = normalize(&joined_raw);
+        if !pipes_to_shell(&joined) {
+            return;
+        }
+        if let Some(rule) = RULES.iter().find(|r| r.id == "exec.pipe-to-shell") {
+            if is_prohibition_prose(&joined_raw, &joined, rule) {
+                return;
+            }
+        }
+        if self
+            .cross_reported
+            .insert((prev.no, "exec.pipe-to-shell".to_string()))
+        {
+            limiter.push(
+                findings,
+                Finding {
+                    rule: "exec.pipe-to-shell".into(),
+                    severity: Severity::Critical,
+                    path: self.rel_path.clone(),
+                    line: prev.no,
+                    message: "Downloads and pipes straight into an interpreter".into(),
+                    snippet: redact(&joined_raw),
+                    disabled: false,
+                },
+            );
+        }
     }
-    findings
 }
 
 /// Fold [-_/] to spaces for injection-phrase matching.
@@ -869,7 +1400,7 @@ fn scan_line_inner(
     findings: &mut Vec<Finding>,
     limiter: &mut FindingLimiter,
 ) {
-    if line.chars().any(is_hidden) {
+    if line_has_hidden(line) {
         limiter.push(
             findings,
             Finding {
@@ -1044,11 +1575,7 @@ fn pipes_to_shell(normalized: &str) -> bool {
         return false;
     }
     for (i, _) in normalized.match_indices('|') {
-        let rest = normalized[i + 1..].trim_start();
-        let rest = rest
-            .strip_prefix("/bin/")
-            .or_else(|| rest.strip_prefix("/usr/bin/"))
-            .unwrap_or(rest);
+        let rest = unwrap_pipe_target(normalized[i + 1..].trim_start());
         for shell in [
             "bash", "zsh", "python3", "python", "perl", "ruby", "node", "sh",
         ] {
@@ -1064,6 +1591,91 @@ fn pipes_to_shell(normalized: &str) -> bool {
         }
     }
     false
+}
+
+/// Strip wrappers between a pipe and the interpreter it feeds:
+/// `| env sh`, `| env -i FOO=1 bash`, `| sudo bash`, `| sudo -E sh`,
+/// `| /usr/bin/env python3`, `| command sh` are all pipe-to-shell.
+fn unwrap_pipe_target(mut rest: &str) -> &str {
+    loop {
+        rest = rest
+            .strip_prefix("/bin/")
+            .or_else(|| rest.strip_prefix("/usr/bin/"))
+            .unwrap_or(rest);
+        let Some((word, tail)) = rest.split_once(char::is_whitespace) else {
+            return rest;
+        };
+        let tail = tail.trim_start();
+        match word {
+            "env" => {
+                // Skip env's flags and VAR=value assignments.
+                let mut t = tail;
+                loop {
+                    let Some((w, after)) = t.split_once(char::is_whitespace) else {
+                        return t;
+                    };
+                    if w.starts_with('-') {
+                        // -u NAME / --unset NAME consume a value.
+                        t = if matches!(w, "-u" | "--unset" | "-c" | "--chdir") {
+                            after
+                                .trim_start()
+                                .split_once(char::is_whitespace)
+                                .map(|(_, rest)| rest.trim_start())
+                                .unwrap_or("")
+                        } else {
+                            after.trim_start()
+                        };
+                    } else if w.contains('=')
+                        && w.split('=').next().is_some_and(|k| {
+                            !k.is_empty()
+                                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        })
+                    {
+                        t = after.trim_start();
+                    } else {
+                        break;
+                    }
+                }
+                rest = t;
+            }
+            "sudo" => {
+                // Skip sudo's flags; -u/-g/-h/-p/-C/-T take a value.
+                let mut t = tail;
+                loop {
+                    let Some((w, after)) = t.split_once(char::is_whitespace) else {
+                        return t;
+                    };
+                    if w.starts_with('-') && w.len() > 1 {
+                        t = if matches!(
+                            w,
+                            "-u" | "-g"
+                                | "-h"
+                                | "-p"
+                                | "-c"
+                                | "-t"
+                                | "--user"
+                                | "--group"
+                                | "--host"
+                                | "--prompt"
+                        ) {
+                            after
+                                .trim_start()
+                                .split_once(char::is_whitespace)
+                                .map(|(_, rest)| rest.trim_start())
+                                .unwrap_or("")
+                        } else {
+                            after.trim_start()
+                        };
+                    } else {
+                        break;
+                    }
+                }
+                rest = t;
+            }
+            "command" | "exec" | "builtin" => rest = tail,
+            _ => return rest,
+        }
+    }
 }
 
 fn longest_base64_run(line: &str) -> Option<usize> {

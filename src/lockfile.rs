@@ -218,32 +218,36 @@ impl Lockfile {
         write_atomic(path, format!("{json}\n").as_bytes(), ".skills.lock.tmp")
     }
     pub fn read(path: &Path) -> Result<Self, String> {
-        let meta =
-            std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("cannot read {}: {e}", crate::report::display_path(path)))?;
         if meta.len() > MAX_LOCK_BYTES {
             return Err(format!(
                 "{} is implausibly large for a skills.lock",
-                path.display()
+                crate::report::display_path(path)
             ));
         }
         if !meta.is_file() {
             return Err(format!(
                 "cannot read {}: not a regular file",
-                path.display()
+                crate::report::display_path(path)
             ));
         }
         let text = crate::read_bounded_text(path, MAX_LOCK_BYTES)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            .map_err(|e| format!("cannot read {}: {e}", crate::report::display_path(path)))?;
         // Duplicate keys are ambiguous (parsers disagree on first vs last);
         // in a file whose whole job is pinning approved state, refuse them.
         if crate::has_duplicate_keys(&text) {
             return Err(format!(
                 "{} has duplicate JSON keys; refusing to read it",
-                path.display()
+                crate::report::display_path(path)
             ));
         }
-        let lock: Lockfile = serde_json::from_str(&text)
-            .map_err(|e| format!("{} is not a valid skills.lock: {e}", path.display()))?;
+        let lock: Lockfile = serde_json::from_str(&text).map_err(|e| {
+            format!(
+                "{} is not a valid skills.lock: {e}",
+                crate::report::display_path(path)
+            )
+        })?;
         lock.validate()?;
         Ok(lock)
     }
@@ -293,6 +297,25 @@ impl Lockfile {
                 if crate::rules::severity_of(rule).is_none() {
                     return Err(format!(
                         "unknown rule {rule:?} for {:?} in skills.lock",
+                        e.path
+                    ));
+                }
+            }
+            for rule in &e.disabled_rules {
+                if crate::rules::severity_of(rule).is_none() || !e.rules.contains(rule) {
+                    return Err(format!(
+                        "invalid disabled rule {rule:?} for {:?} in skills.lock",
+                        e.path
+                    ));
+                }
+            }
+            if let Some(special) = &e.special {
+                if !matches!(
+                    special.as_str(),
+                    "fifo" | "socket" | "char-device" | "block-device" | "special"
+                ) {
+                    return Err(format!(
+                        "invalid special-file type {special:?} for {:?} in skills.lock",
                         e.path
                     ));
                 }
@@ -482,6 +505,24 @@ pub fn diff(lock: &Lockfile, scan: &ScanResult) -> Drift {
                     .map(|s| s.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
+            ));
+        }
+        if before.special != after.special {
+            drift.changed.push(format!(
+                "{path}: special-file type changed {:?} -> {:?}",
+                before.special, after.special
+            ));
+        }
+        if before.scan_error != after.scan_error {
+            drift.changed.push(format!(
+                "{path}: scan-error state changed {} -> {}",
+                before.scan_error, after.scan_error
+            ));
+        }
+        if before.disabled_rules != after.disabled_rules {
+            drift.changed.push(format!(
+                "{path}: disabled-server findings changed {:?} -> {:?}",
+                before.disabled_rules, after.disabled_rules
             ));
         }
         if before.executable != after.executable {

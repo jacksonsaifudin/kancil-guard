@@ -81,7 +81,7 @@ pub fn generate_key(out: &Path) -> Result<GeneratedKey, String> {
         if path.symlink_metadata().is_ok() {
             return Err(format!(
                 "{} already exists; refusing to overwrite a key file",
-                path.display()
+                crate::report::display_path(path)
             ));
         }
     }
@@ -113,10 +113,10 @@ pub fn generate_key(out: &Path) -> Result<GeneratedKey, String> {
         }
         let mut f = options
             .open(path)
-            .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+            .map_err(|e| format!("cannot create {}: {e}", crate::report::display_path(path)))?;
         f.write_all(bytes)
             .and_then(|_| f.sync_all())
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))
+            .map_err(|e| format!("cannot write {}: {e}", crate::report::display_path(path)))
     };
     let result = write_private(out, &contents);
     contents.fill(0);
@@ -134,10 +134,10 @@ pub fn generate_key(out: &Path) -> Result<GeneratedKey, String> {
         }
         let mut f = options
             .open(path)
-            .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+            .map_err(|e| format!("cannot create {}: {e}", crate::report::display_path(path)))?;
         f.write_all(format!("{public_key_hex}\n").as_bytes())
             .and_then(|_| f.sync_all())
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))
+            .map_err(|e| format!("cannot write {}: {e}", crate::report::display_path(path)))
     };
     if let Err(e) = write_public(&public_path) {
         // Do not leave a private key whose public half failed to land.
@@ -159,11 +159,11 @@ pub fn warn_if_key_readable(path: &Path) {
         if let Ok(meta) = std::fs::metadata(path) {
             let mode = meta.permissions().mode();
             if mode & 0o077 != 0 {
-                eprintln!(
-                    "warning: signing key {} is readable by group/other (mode {:o}); chmod 600 it",
-                    path.display(),
+                crate::report::write_stderr(&format!(
+                    "warning: signing key {} is readable by group/other (mode {:o}); chmod 600 it\n",
+                    crate::report::display_path(path),
                     mode & 0o777
-                );
+                ));
             }
         }
     }
@@ -173,8 +173,12 @@ pub fn warn_if_key_readable(path: &Path) {
 
 /// Load a signing key written by `keygen` (a bare 64-hex seed also works).
 pub fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
-    let text = crate::read_bounded_text(path, 65_536)
-        .map_err(|e| format!("cannot read signing key {}: {e}", path.display()))?;
+    let text = crate::read_bounded_text(path, 65_536).map_err(|e| {
+        format!(
+            "cannot read signing key {}: {e}",
+            crate::report::display_path(path)
+        )
+    })?;
     let mut seed_hex: Option<String> = None;
     for line in text.lines() {
         let line = line.trim();
@@ -192,7 +196,7 @@ pub fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
             } else {
                 return Err(format!(
                     "{} is not a kancil-guard signing key (no seed line); create one with: kancil-guard keygen",
-                    path.display()
+                    crate::report::display_path(path)
                 ));
             }
         }
@@ -204,9 +208,12 @@ pub fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
     // Wipe the hex copy before it drops.
     let mut seed_hex_bytes = std::mem::take(&mut seed_hex).into_bytes();
     seed_hex_bytes.fill(0);
-    let mut seed: [u8; 32] = decoded
-        .and_then(|v| v.try_into().ok())
-        .ok_or_else(|| format!("seed in {} is not 64 hex chars", path.display()))?;
+    let mut seed: [u8; 32] = decoded.and_then(|v| v.try_into().ok()).ok_or_else(|| {
+        format!(
+            "seed in {} is not 64 hex chars",
+            crate::report::display_path(path)
+        )
+    })?;
     let key = SigningKey::from_bytes(&seed);
     seed.fill(0);
     Ok(key)
@@ -273,7 +280,7 @@ pub fn parse_pubkey_arg(value: &Path) -> Result<String, String> {
     let text = crate::read_bounded_text(value, 65_536).map_err(|e| {
         format!(
             "--pubkey is neither a 64-hex public key nor a readable file ({}: {e})",
-            value.display()
+            crate::report::display_path(value)
         )
     })?;
     for line in text.lines() {
@@ -286,5 +293,8 @@ pub fn parse_pubkey_arg(value: &Path) -> Result<String, String> {
             return Ok(candidate.to_ascii_lowercase());
         }
     }
-    Err(format!("no 64-hex public key found in {}", value.display()))
+    Err(format!(
+        "no 64-hex public key found in {}",
+        crate::report::display_path(value)
+    ))
 }

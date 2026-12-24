@@ -160,20 +160,34 @@ impl Policy {
     /// permissions, malformed rule patterns and duplicate JSON keys are
     /// all refused: a typo must fail closed, not silently weaken the bar.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let meta = std::fs::metadata(path)
-            .map_err(|e| format!("cannot read policy {}: {e}", path.display()))?;
+        let meta = std::fs::metadata(path).map_err(|e| {
+            format!(
+                "cannot read policy {}: {e}",
+                crate::report::display_path(path)
+            )
+        })?;
         if meta.len() > MAX_POLICY_BYTES {
-            return Err(format!("policy {} is implausibly large", path.display()));
+            return Err(format!(
+                "policy {} is implausibly large",
+                crate::report::display_path(path)
+            ));
         }
         if !meta.is_file() {
-            return Err(format!("policy {} is not a regular file", path.display()));
+            return Err(format!(
+                "policy {} is not a regular file",
+                crate::report::display_path(path)
+            ));
         }
-        let text = crate::read_bounded_text(path, MAX_POLICY_BYTES)
-            .map_err(|e| format!("cannot read policy {}: {e}", path.display()))?;
+        let text = crate::read_bounded_text(path, MAX_POLICY_BYTES).map_err(|e| {
+            format!(
+                "cannot read policy {}: {e}",
+                crate::report::display_path(path)
+            )
+        })?;
         if crate::has_duplicate_keys(&text) {
             return Err(format!(
                 "policy {} has duplicate JSON keys; refusing to read it",
-                path.display()
+                crate::report::display_path(path)
             ));
         }
         #[derive(Deserialize)]
@@ -196,8 +210,12 @@ impl Policy {
             #[serde(default)]
             allow: Vec<Allow>,
         }
-        let raw: Raw = serde_json::from_str(&text)
-            .map_err(|e| format!("{} is not a valid policy: {e}", path.display()))?;
+        let raw: Raw = serde_json::from_str(&text).map_err(|e| {
+            format!(
+                "{} is not a valid policy: {e}",
+                crate::report::display_path(path)
+            )
+        })?;
         Self {
             name: raw.name.unwrap_or_else(|| "custom".into()),
             fail_on: raw.fail_on,
@@ -213,7 +231,7 @@ impl Policy {
             policy.check_refuses_something().map_err(|e| {
                 format!(
                     "policy {} {e}; use --preset observe for report-only",
-                    path.display()
+                    crate::report::display_path(path)
                 )
             })?;
             Ok(policy)
@@ -444,12 +462,19 @@ impl Policy {
     pub fn evaluate_entries(&self, entries: &[crate::Entry]) -> Vec<String> {
         let mut violations = Vec::new();
         for entry in entries {
-            // Mirror evaluate(): MCP findings from a config whose
-            // servers are all disabled are recorded, not violations.
+            // Mirror evaluate()'s per-finding disabled semantics: a
+            // rule recorded in `disabled_rules` came only from
+            // disabled servers, so it is not a live violation even
+            // when an enabled benign server shares the config.
+            // Older locks carry no `disabled_rules`; for those, fall
+            // back to the all-servers-disabled approximation.
             let all_mcp_disabled = !entry.mcp_servers.is_empty()
                 && entry.mcp_servers.iter().all(|server| server.disabled);
             for rule in &entry.rules {
-                if all_mcp_disabled && rule.starts_with("mcp.") {
+                if entry.disabled_rules.contains(rule) {
+                    continue;
+                }
+                if entry.disabled_rules.is_empty() && all_mcp_disabled && rule.starts_with("mcp.") {
                     continue;
                 }
                 if self.allowed_for(&entry.path, rule, Some(&entry.sha256)) {

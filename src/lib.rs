@@ -10,7 +10,7 @@ pub mod rules;
 pub mod signing;
 pub mod state;
 
-use rules::{scan_line_limited, scan_text, Finding, FindingLimiter, Severity};
+use rules::{Finding, FindingLimiter, Severity, StreamScanner};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -41,7 +41,7 @@ pub enum EntryKind {
     Other,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServer {
     pub name: String,
@@ -83,6 +83,24 @@ pub struct Entry {
     /// Set when the file could not be rule-scanned (binary content).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub unscanned: Option<String>,
+    /// Exact special-file type (`fifo`, `socket`, `char-device`,
+    /// `block-device`) when the entry is one: swapping a FIFO for a
+    /// socket is drift, not the same pinned state. Absent otherwise
+    /// and in older locks.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub special: Option<String>,
+    /// Explicit marker for a scan-error placeholder entry, so a real
+    /// file whose content happens to hash to the placeholder value
+    /// is not mistaken for one. Absent (false) in older locks, whose
+    /// placeholders are recognised by their `scan error:` note.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scan_error: bool,
+    /// Rules whose findings all came from disabled MCP servers:
+    /// recorded for review, but not live violations. This is what
+    /// lets `sign` judge a lock with the same disabled semantics as
+    /// `lock`/`verify`. Absent in older locks.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub disabled_rules: Vec<String>,
 }
 
 impl Entry {
@@ -100,6 +118,9 @@ impl Entry {
             permissions: Vec::new(),
             rules: Vec::new(),
             unscanned: None,
+            special: None,
+            scan_error: false,
+            disabled_rules: Vec::new(),
         }
     }
 }
@@ -116,7 +137,12 @@ pub fn scan_error_placeholder_sha256() -> String {
 
 impl Entry {
     pub fn is_scan_error_placeholder(&self) -> bool {
-        self.sha256 == scan_error_placeholder_sha256()
+        // The explicit marker (or, in locks written before it
+        // existed, the `scan error:` note) is the placeholder
+        // signal — never the hash alone: a real file containing
+        // exactly the placeholder bytes hashes to the same value
+        // and is a perfectly pinnable file.
+        self.scan_error
             || self
                 .unscanned
                 .as_deref()
@@ -184,7 +210,10 @@ pub(crate) fn open_regular_file(path: &Path) -> std::io::Result<fs::File> {
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("{} is not a regular file", path.display()),
+            format!(
+                "{} is not a regular file",
+                crate::report::display_path(path)
+            ),
         ));
     }
     Ok(file)
@@ -428,10 +457,38 @@ pub(crate) fn has_duplicate_keys(text: &str) -> bool {
                         // hide a duplicate of "mcpServers".
                         if chars[i + 1] == 'u' && i + 5 < chars.len() {
                             let hex: String = chars[i + 2..i + 6].iter().collect();
-                            if let Some(c) =
-                                u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
-                            {
-                                s.push(c);
+                            if let Ok(unit) = u32::from_str_radix(&hex, 16) {
+                                // A surrogate pair escape
+                                // (\ud83d\ude00) is the same key as
+                                // the literal character; decode the
+                                // pair so the two spellings collide.
+                                if (0xd800..0xdc00).contains(&unit)
+                                    && chars.get(i + 6) == Some(&'\\')
+                                    && chars.get(i + 7) == Some(&'u')
+                                    && i + 11 < chars.len()
+                                {
+                                    let hex2: String = chars[i + 8..i + 12].iter().collect();
+                                    if let Ok(low) = u32::from_str_radix(&hex2, 16) {
+                                        if (0xdc00..0xe000).contains(&low) {
+                                            let cp =
+                                                0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
+                                            if let Some(c) = char::from_u32(cp) {
+                                                s.push(c);
+                                                i += 12;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(c) = char::from_u32(unit) {
+                                    s.push(c);
+                                    i += 6;
+                                    continue;
+                                }
+                                // Lone surrogate: not a valid JSON
+                                // string scalar; mark it so two
+                                // spellings still compare equal.
+                                s.push('\u{fffd}');
                                 i += 6;
                                 continue;
                             }
@@ -490,6 +547,9 @@ fn server_findings(
     env_keys: &[String],
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
+    // A server name or env key can itself be secret-shaped; nothing
+    // secret-shaped is stored in the lock or printed in a report.
+    let name = &rules::redact(name);
     let full = format!("{command} {}", args.join(" ")).trim().to_string();
     let mut push = |rule: &str, sev: Severity, msg: String| {
         findings.push(Finding {
@@ -510,11 +570,12 @@ fn server_findings(
         );
     }
     if let Some(u) = url {
-        if u.to_ascii_lowercase().starts_with("http://") {
+        let lower = u.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("ws://") {
             push(
                 "mcp.plain-http",
                 Severity::Medium,
-                format!("MCP server '{name}' uses plain HTTP"),
+                format!("MCP server '{name}' uses a plain (unencrypted) transport"),
             );
         }
     }
@@ -524,7 +585,10 @@ fn server_findings(
             push(
                 "mcp.secret-env",
                 Severity::Low,
-                format!("MCP server '{name}' receives secret env var {key}"),
+                format!(
+                    "MCP server '{name}' receives secret env var {}",
+                    rules::redact(key)
+                ),
             );
         }
     }
@@ -605,27 +669,172 @@ fn is_exactly_pinned(spec: &str) -> bool {
 }
 
 fn unpinned_runner(command: &str, args: &[String]) -> Option<String> {
-    // Unwrap shells / env / corepack / volta so
-    // `sh -c "npx -y pkg"` cannot hide the runner.
-    let cmd_base = Path::new(command)
+    unpinned_runner_depth(command, args, 0)
+}
+
+/// Basename of a command, lowercased, `.cmd`/`.exe` stripped.
+fn command_base(command: &str) -> String {
+    let base = Path::new(command)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(command)
         .to_ascii_lowercase();
-    let cmd_base = cmd_base
-        .strip_suffix(".cmd")
-        .or_else(|| cmd_base.strip_suffix(".exe"))
-        .unwrap_or(&cmd_base)
-        .to_string();
-    match cmd_base.as_str() {
-        "sh" | "bash" | "zsh" | "dash" => {
-            if let Some(pos) = args.iter().position(|a| a == "-c") {
-                if let Some(script) = args.get(pos + 1) {
-                    let words: Vec<String> =
-                        script.split_whitespace().map(str::to_string).collect();
-                    if let Some((first, rest)) = words.split_first() {
-                        return unpinned_runner(first, rest);
+    base.strip_suffix(".cmd")
+        .or_else(|| base.strip_suffix(".exe"))
+        .unwrap_or(&base)
+        .to_string()
+}
+
+const RUNNER_WORDS: &[&str] = &[
+    "npx", "bunx", "uvx", "npm", "pnpm", "yarn", "bun", "deno", "pipx", "uv", "docker", "podman",
+    "sh", "bash", "zsh", "dash", "cmd", "env", "corepack", "volta", "timeout", "sudo", "command",
+];
+
+/// Split a shell script into command segments on `&&`, `||`, `;`,
+/// `|` and newlines outside quotes, then word-split each segment
+/// honouring single/double quotes. Enough to see through
+/// `cd /tmp && npx -y pkg` without running a shell.
+fn shell_segments(script: &str) -> Vec<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut chars = script.chars().peekable();
+    let mut quote: Option<char> = None;
+    let end_word = |word: &mut String, words: &mut Vec<String>| {
+        if !word.is_empty() {
+            words.push(std::mem::take(word));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        word.push(next);
                     }
+                } else {
+                    word.push(c);
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        word.push(next);
+                    }
+                }
+                '&' | '|' => {
+                    if chars.peek() == Some(&c) {
+                        chars.next();
+                    }
+                    end_word(&mut word, &mut words);
+                    if !words.is_empty() {
+                        segments.push(std::mem::take(&mut words));
+                    }
+                }
+                ';' | '\n' | '(' | ')' => {
+                    end_word(&mut word, &mut words);
+                    if !words.is_empty() {
+                        segments.push(std::mem::take(&mut words));
+                    }
+                }
+                c if c.is_whitespace() => end_word(&mut word, &mut words),
+                _ => word.push(c),
+            },
+        }
+    }
+    end_word(&mut word, &mut words);
+    if !words.is_empty() {
+        segments.push(words);
+    }
+    segments
+}
+
+fn unpinned_in_script(script: &str, depth: usize) -> Option<String> {
+    for segment in shell_segments(script) {
+        // Skip leading VAR=value assignments and shell keywords that
+        // prefix a command.
+        let mut words = segment.as_slice();
+        while let Some(first) = words.first() {
+            let assignment = first.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+            if assignment || matches!(first.as_str(), "then" | "do" | "else" | "exec" | "command") {
+                words = &words[1..];
+            } else {
+                break;
+            }
+        }
+        if let Some((first, rest)) = words.split_first() {
+            if let Some(runner) = unpinned_runner_depth(first, rest, depth + 1) {
+                return Some(runner);
+            }
+        }
+    }
+    None
+}
+
+/// Skip wrapper flags. `value_flags` consume the following argument;
+/// flags with `=value` and plain boolean flags consume only
+/// themselves. Stops at the first positional argument.
+fn skip_wrapper_flags<'a>(args: &'a [String], value_flags: &[&str]) -> &'a [String] {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            return &args[i + 1..];
+        }
+        if value_flags.contains(&a.as_str()) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    &args[i.min(args.len())..]
+}
+
+fn unpinned_runner_depth(command: &str, args: &[String], depth: usize) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    // A whole command line in the command string ("npx -y pkg" with
+    // no args array) is still a command line.
+    if command.contains(char::is_whitespace) {
+        let words = shell_segments(command)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if let Some((first, rest)) = words.split_first() {
+            if RUNNER_WORDS.contains(&command_base(first).as_str()) {
+                let mut all: Vec<String> = rest.to_vec();
+                all.extend(args.iter().cloned());
+                return unpinned_runner_depth(first, &all, depth + 1);
+            }
+        }
+    }
+    let base = command_base(command);
+    match base.as_str() {
+        // Unwrap shells / env / corepack / volta / timeout / sudo so
+        // `sh -lc "cd /tmp && npx -y pkg"` cannot hide the runner.
+        "sh" | "bash" | "zsh" | "dash" => {
+            // Any short-flag cluster containing c (-c, -lc, -ec...)
+            // introduces the script as the next argument.
+            let pos = args.iter().position(|a| {
+                a.starts_with('-')
+                    && !a.starts_with("--")
+                    && a.len() > 1
+                    && a[1..].chars().all(|c| c.is_ascii_alphabetic())
+                    && a.contains('c')
+            });
+            if let Some(pos) = pos {
+                if let Some(script) = args.get(pos + 1) {
+                    return unpinned_in_script(script, depth);
                 }
             }
             return None;
@@ -633,53 +842,99 @@ fn unpinned_runner(command: &str, args: &[String]) -> Option<String> {
         "cmd" => {
             if let Some(pos) = args.iter().position(|a| a.eq_ignore_ascii_case("/c")) {
                 if let Some(script) = args.get(pos + 1) {
-                    let words: Vec<String> =
-                        script.split_whitespace().map(str::to_string).collect();
-                    if let Some((first, rest)) = words.split_first() {
-                        return unpinned_runner(first, rest);
-                    }
+                    return unpinned_in_script(script, depth);
                 }
             }
             return None;
         }
         "env" => {
-            let rest: Vec<String> = args
-                .iter()
-                .skip_while(|a| a.starts_with('-') || a.contains('='))
-                .cloned()
-                .collect();
-            if let Some((first, tail)) = rest.split_first() {
-                return unpinned_runner(first, tail);
+            // env [-i] [-u NAME]... [-C dir] [VAR=value]... command
+            // env -S "command line" splits its argument.
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                match a.as_str() {
+                    "--" => {
+                        i += 1;
+                        break;
+                    }
+                    "-u" | "--unset" | "-C" | "--chdir" => i += 2,
+                    "-S" | "--split-string" => {
+                        if let Some(script) = args.get(i + 1) {
+                            return unpinned_in_script(script, depth);
+                        }
+                        return None;
+                    }
+                    _ if a.starts_with("--unset=") || a.starts_with("--chdir=") => i += 1,
+                    _ if a.starts_with('-') && a.len() > 1 => i += 1,
+                    _ if a.split_once('=').is_some_and(|(k, _)| {
+                        !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    }) =>
+                    {
+                        i += 1
+                    }
+                    _ => break,
+                }
+            }
+            if let Some((first, tail)) = args[i.min(args.len())..].split_first() {
+                return unpinned_runner_depth(first, tail, depth + 1);
             }
             return None;
         }
         "corepack" => {
-            if let Some((first, tail)) = args.split_first() {
-                return unpinned_runner(first, tail);
+            let rest = skip_wrapper_flags(args, &[]);
+            if let Some((first, tail)) = rest.split_first() {
+                return unpinned_runner_depth(first, tail, depth + 1);
             }
             return None;
         }
         "volta" if args.first().map(String::as_str) == Some("run") => {
-            if let Some((first, tail)) = args[1..].split_first() {
-                return unpinned_runner(first, tail);
+            // volta run [--node VERSION] [--npm VERSION]... command
+            let rest = skip_wrapper_flags(
+                &args[1..],
+                &["--node", "--npm", "--yarn", "--pnpm", "--bundled-npm"],
+            );
+            if let Some((first, tail)) = rest.split_first() {
+                return unpinned_runner_depth(first, tail, depth + 1);
+            }
+            return None;
+        }
+        "timeout" => {
+            // timeout [flags] DURATION command
+            let rest = skip_wrapper_flags(args, &["-k", "--kill-after", "-s", "--signal"]);
+            // First positional is the duration, second is the command.
+            if let Some((_, tail)) = rest.split_first() {
+                if let Some((first, tail)) = tail.split_first() {
+                    return unpinned_runner_depth(first, tail, depth + 1);
+                }
+            }
+            return None;
+        }
+        "sudo" => {
+            let rest = skip_wrapper_flags(
+                args,
+                &[
+                    "-u", "-g", "-h", "-p", "-C", "-T", "--user", "--group", "--host", "--prompt",
+                ],
+            );
+            if let Some((first, tail)) = rest.split_first() {
+                return unpinned_runner_depth(first, tail, depth + 1);
+            }
+            return None;
+        }
+        "command" | "exec" => {
+            let rest = skip_wrapper_flags(args, &[]);
+            if let Some((first, tail)) = rest.split_first() {
+                return unpinned_runner_depth(first, tail, depth + 1);
             }
             return None;
         }
         _ => {}
     }
-    let base = Path::new(command)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(command)
-        .to_ascii_lowercase();
-    let base = base
-        .strip_suffix(".cmd")
-        .or_else(|| base.strip_suffix(".exe"))
-        .unwrap_or(&base)
-        .to_string();
     let sub = args.first().map(String::as_str).unwrap_or("");
     let (runner, rest): (String, &[String]) = match (base.as_str(), sub) {
         ("npx" | "bunx" | "uvx", _) => (base.clone(), args),
+        ("npm", "exec" | "x") => (format!("npm {sub}"), &args[1..]),
         ("pnpm" | "yarn", "dlx") => (format!("{base} dlx"), &args[1..]),
         ("bun", "x") => ("bun x".into(), &args[1..]),
         ("deno", "run") => ("deno run".into(), &args[1..]),
@@ -690,41 +945,33 @@ fn unpinned_runner(command: &str, args: &[String]) -> Option<String> {
         ("docker" | "podman", "run") => (format!("{base} run"), &args[1..]),
         _ => return None,
     };
-    // Extra fetched code (--with) must be pinned too.
+    // Every fetched-code spec must be pinned: --with, --package/-p
+    // and --from may each repeat, and one unpinned spec among pinned
+    // ones still fetches unpinned code.
+    let mut saw_package_spec = false;
     for (i, a) in rest.iter().enumerate() {
-        let spec = if a == "--with" {
-            rest.get(i + 1).map(String::as_str)
-        } else {
-            a.strip_prefix("--with=")
-        };
-        if let Some(spec) = spec {
-            if !is_exactly_pinned(spec) {
-                return Some(runner);
+        for flag in ["--with", "--package", "-p", "--from"] {
+            let spec = if a == flag {
+                rest.get(i + 1).map(String::as_str)
+            } else if flag.starts_with("--") {
+                a.strip_prefix(&format!("{flag}="))
+            } else {
+                None
+            };
+            if let Some(spec) = spec {
+                if flag != "--with" {
+                    saw_package_spec = true;
+                }
+                if !is_exactly_pinned(spec) {
+                    return Some(runner);
+                }
             }
         }
     }
-    // --package/--from specs pin the fetched code too.
-    for a in rest {
-        for prefix in ["--package=", "--from="] {
-            if let Some(spec) = a.strip_prefix(prefix) {
-                return if is_exactly_pinned(spec) {
-                    None
-                } else {
-                    Some(runner)
-                };
-            }
-        }
-    }
-    for flag in ["--package", "-p", "--from"] {
-        if let Some(pos) = rest.iter().position(|a| a == flag) {
-            if let Some(spec) = rest.get(pos + 1) {
-                return if is_exactly_pinned(spec) {
-                    None
-                } else {
-                    Some(runner)
-                };
-            }
-        }
+    if saw_package_spec {
+        // The positional argument names a binary from the pinned
+        // package(s), not another fetched package.
+        return None;
     }
     match package_arg(rest) {
         Some(spec) if is_exactly_pinned(spec) => None,
@@ -739,6 +986,16 @@ struct ServerDraft {
     url: Option<String>,
     env_keys: Vec<String>,
     disabled: bool,
+}
+
+/// Env key names are pinned, values never are — and a "key" that
+/// itself carries a value (`FOO=secret`) or is secret-shaped is
+/// redacted like any other credential.
+fn redact_env_key(key: &str) -> String {
+    if let Some((name, _)) = key.split_once('=') {
+        return format!("{}=[redacted]", rules::redact(name));
+    }
+    rules::redact(key)
 }
 
 fn build_server(rel: &str, mut draft: ServerDraft, findings: &mut Vec<Finding>) -> McpServer {
@@ -764,10 +1021,14 @@ fn build_server(rel: &str, mut draft: ServerDraft, findings: &mut Vec<Finding>) 
         .trim()
         .to_string();
     McpServer {
-        name: draft.name,
+        name: rules::redact(&draft.name),
         command: rules::redact(&full),
         url: draft.url.as_deref().map(clean_url),
-        env_keys: draft.env_keys,
+        env_keys: draft
+            .env_keys
+            .iter()
+            .map(|key| redact_env_key(key))
+            .collect(),
         disabled: draft.disabled,
     }
 }
@@ -925,8 +1186,18 @@ fn parse_mcp_json(rel: &str, text: &str) -> (Vec<McpServer>, Vec<Finding>, bool)
             servers.push(server);
         }
     }
-    servers.sort_by(|a, b| a.name.cmp(&b.name).then(a.command.cmp(&b.command)));
-    servers.dedup_by(|a, b| a.name == b.name && a.command == b.command && a.url == b.url);
+    // Dedup only byte-identical definitions: an enabled twin of a
+    // disabled server (or one with different env keys) is a
+    // different approval and must stay pinned.
+    servers.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then(a.command.cmp(&b.command))
+            .then(a.url.cmp(&b.url))
+            .then(a.disabled.cmp(&b.disabled))
+            .then(a.env_keys.cmp(&b.env_keys))
+    });
+    servers.dedup();
     (servers, findings, true)
 }
 
@@ -948,7 +1219,11 @@ fn parse_mcp_text(rel: &str, text: &str) -> (Vec<McpServer>, Vec<Finding>) {
     let mut current: Option<McpDraft> = None;
     let mut in_env_table = false;
     let mut yaml_mode = false;
-    let mut yaml_env = false;
+    // Indentation is relative: servers may sit at 2, 4 or any other
+    // indent, fields deeper than the server, env keys deeper still.
+    let mut yaml_server_indent: Option<usize> = None;
+    let mut yaml_env_indent: Option<usize> = None;
+    let mut yaml_args = false;
     let flush =
         |cur: &mut Option<McpDraft>, servers: &mut Vec<McpServer>, findings: &mut Vec<Finding>| {
             if let Some((name, cmd, args, url, env, disabled)) = cur.take() {
@@ -1012,15 +1287,33 @@ fn parse_mcp_text(rel: &str, text: &str) -> (Vec<McpServer>, Vec<Finding>) {
         // YAML: mcpServers: / servers: then indented server names.
         if t == "mcpServers:" || t == "mcp_servers:" || t == "servers:" {
             yaml_mode = true;
+            yaml_server_indent = None;
+            yaml_env_indent = None;
+            yaml_args = false;
             continue;
         }
         if yaml_mode {
             let indent = line.len() - line.trim_start().len();
-            if indent == 0 && !t.is_empty() && !t.starts_with('#') {
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            if indent == 0 {
                 yaml_mode = false;
+                yaml_server_indent = None;
                 flush(&mut current, &mut servers, &mut findings);
-            } else if indent <= 2 && t.ends_with(':') && !t.contains(' ') {
+                continue;
+            }
+            let is_server_header = t.ends_with(':')
+                && !t.contains(' ')
+                && match yaml_server_indent {
+                    None => true,
+                    Some(server_indent) => indent == server_indent,
+                };
+            if is_server_header {
                 flush(&mut current, &mut servers, &mut findings);
+                yaml_server_indent = Some(indent);
+                yaml_env_indent = None;
+                yaml_args = false;
                 current = Some((
                     t.trim_end_matches(':').trim_matches('"').to_string(),
                     String::new(),
@@ -1029,21 +1322,42 @@ fn parse_mcp_text(rel: &str, text: &str) -> (Vec<McpServer>, Vec<Finding>) {
                     Vec::new(),
                     false,
                 ));
-                yaml_env = false;
                 continue;
-            } else if let Some(cur) = current.as_mut() {
-                if t == "env:" || t == "environment:" || t == "headers:" {
-                    yaml_env = true;
+            }
+            if let Some(cur) = current.as_mut() {
+                if let Some(item) = t.strip_prefix("- ") {
+                    // YAML list item: only an args list is pinned.
+                    if yaml_args {
+                        cur.2
+                            .push(item.trim().trim_matches('"').trim_matches('\'').to_string());
+                    }
                     continue;
                 }
                 if let Some((key, value)) = t.split_once(':') {
                     let (key, value) = (key.trim(), value.trim());
-                    if yaml_env && indent >= 6 {
+                    if yaml_env_indent.is_some_and(|env_indent| indent > env_indent) {
                         cur.4.push(key.trim_matches('"').to_string());
                         continue;
                     }
-                    yaml_env = false;
+                    yaml_env_indent = None;
+                    yaml_args = false;
                     match key {
+                        "env" | "environment" | "headers" => {
+                            if value.is_empty() {
+                                yaml_env_indent = Some(indent);
+                            } else {
+                                // Inline mapping { KEY: value, ... }.
+                                for part in value.trim_matches(|c| c == '{' || c == '}').split(',')
+                                {
+                                    if let Some((k, _)) = part.split_once(':') {
+                                        let k = k.trim().trim_matches('"');
+                                        if !k.is_empty() {
+                                            cur.4.push(k.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         "disabled" => cur.5 = value == "true",
                         "enabled" => cur.5 = value == "false",
                         "command" => cur.1 = value.trim_matches('"').trim_matches('\'').to_string(),
@@ -1051,22 +1365,25 @@ fn parse_mcp_text(rel: &str, text: &str) -> (Vec<McpServer>, Vec<Finding>) {
                             cur.3 = Some(value.trim_matches('"').trim_matches('\'').to_string())
                         }
                         "args" => {
-                            cur.2 = value
-                                .trim_matches(|c| c == '[' || c == ']')
-                                .split(',')
-                                .map(|a| a.trim().trim_matches('"').trim_matches('\'').to_string())
-                                .filter(|a| !a.is_empty())
-                                .collect();
+                            if value.is_empty() {
+                                yaml_args = true;
+                            } else {
+                                cur.2 = value
+                                    .trim_matches(|c| c == '[' || c == ']')
+                                    .split(',')
+                                    .map(|a| {
+                                        a.trim().trim_matches('"').trim_matches('\'').to_string()
+                                    })
+                                    .filter(|a| !a.is_empty())
+                                    .collect();
+                            }
                         }
                         _ => {}
                     }
-                } else if let Some(item) = t.strip_prefix("- ") {
-                    // YAML args list item.
-                    cur.2
-                        .push(item.trim().trim_matches('"').trim_matches('\'').to_string());
                 }
                 continue;
             }
+            continue;
         }
         let Some(cur) = current.as_mut() else {
             continue;
@@ -1108,7 +1425,15 @@ fn parse_mcp_text(rel: &str, text: &str) -> (Vec<McpServer>, Vec<Finding>) {
         }
     }
     flush(&mut current, &mut servers, &mut findings);
-    servers.sort_by(|a, b| a.name.cmp(&b.name));
+    servers.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then(a.command.cmp(&b.command))
+            .then(a.url.cmp(&b.url))
+            .then(a.disabled.cmp(&b.disabled))
+            .then(a.env_keys.cmp(&b.env_keys))
+    });
+    servers.dedup();
     (servers, findings)
 }
 
@@ -1116,18 +1441,216 @@ fn parse_mcp_text(rel: &str, text: &str) -> (Vec<McpServer>, Vec<Finding>) {
 
 struct Ctx<'a> {
     prefix: String,
+    /// Canonical path of the excluded file (the lock itself).
     exclude: Option<PathBuf>,
+    /// Lexical absolute path of the excluded file, so a dangling
+    /// symlink sitting exactly where the lock will be written is
+    /// excluded the same way before and after the write.
+    exclude_lexical: Option<PathBuf>,
+    /// Dependency-tree files seen across the whole scan, so the
+    /// entry cap is global, not per tree.
+    manifest_files: usize,
     result: &'a mut ScanResult,
+}
+
+/// Lexically absolutise and normalise a path (no symlink resolution).
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Is `path` the excluded lock file itself? A symlink *to* the lock
+/// is not the lock: it is a tree entry like any other, pinned and
+/// reported, so planting one after locking is drift. Only the lock
+/// path itself (lexically, covering a dangling symlink there before
+/// the write) and non-symlink aliases of it (hard links) are skipped.
+fn is_excluded(ctx: &Ctx, path: &Path, meta: &fs::Metadata) -> bool {
+    if let Some(lexical) = &ctx.exclude_lexical {
+        if &lexical_absolute(path) == lexical {
+            return true;
+        }
+    }
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    if let Some(ex) = &ctx.exclude {
+        if let Ok(canon) = fs::canonicalize(path) {
+            if &canon == ex {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Exact special-file type, pinned so a FIFO swapped for a socket
+/// (or a device) is drift.
+fn special_type(meta: &fs::Metadata) -> &'static str {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let ft = meta.file_type();
+        if ft.is_fifo() {
+            return "fifo";
+        }
+        if ft.is_socket() {
+            return "socket";
+        }
+        if ft.is_char_device() {
+            return "char-device";
+        }
+        if ft.is_block_device() {
+            return "block-device";
+        }
+    }
+    let _ = meta;
+    "special"
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+/// Incremental decoder for the streaming rule scan: chunks may split
+/// a multi-byte UTF-8 character, a UTF-16 code unit, or a surrogate
+/// pair, and none of those splits may hide text from the rules.
+/// UTF-16 with a BOM is decoded as UTF-16 for the whole file, so a
+/// payload past the collect limit is not scanned as NUL-separated
+/// UTF-8 lossy gibberish.
+struct StreamDecoder {
+    encoding: Option<Encoding>,
+    pending_bytes: Vec<u8>,
+    pending_high_surrogate: Option<u16>,
+}
+
+impl StreamDecoder {
+    fn new() -> Self {
+        Self {
+            encoding: None,
+            pending_bytes: Vec::new(),
+            pending_high_surrogate: None,
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8], last: bool) -> String {
+        self.pending_bytes.extend_from_slice(chunk);
+        if self.encoding.is_none() {
+            if self.pending_bytes.len() < 2 && !last {
+                return String::new();
+            }
+            self.encoding = Some(if self.pending_bytes.starts_with(&[0xff, 0xfe]) {
+                self.pending_bytes.drain(..2);
+                Encoding::Utf16Le
+            } else if self.pending_bytes.starts_with(&[0xfe, 0xff]) {
+                self.pending_bytes.drain(..2);
+                Encoding::Utf16Be
+            } else {
+                Encoding::Utf8
+            });
+        }
+        match self.encoding {
+            Some(Encoding::Utf8) => self.decode_utf8(last),
+            Some(enc) => self.decode_utf16(enc == Encoding::Utf16Le, last),
+            None => String::new(),
+        }
+    }
+
+    fn decode_utf8(&mut self, last: bool) -> String {
+        let bytes = std::mem::take(&mut self.pending_bytes);
+        if last {
+            return String::from_utf8_lossy(&bytes).into_owned();
+        }
+        // Hold back an incomplete multi-byte tail for the next chunk;
+        // decode everything before it, lossily where invalid.
+        match std::str::from_utf8(&bytes) {
+            Ok(text) => text.to_string(),
+            Err(e) if e.error_len().is_none() => {
+                let valid = e.valid_up_to();
+                let text = String::from_utf8_lossy(&bytes[..valid]).into_owned();
+                self.pending_bytes = bytes[valid..].to_vec();
+                text
+            }
+            Err(_) => {
+                // Invalid bytes somewhere: decode lossily, but still
+                // hold a possibly-incomplete tail (up to 3 bytes that
+                // could start a multi-byte character).
+                let mut hold = 0;
+                for back in 1..=3.min(bytes.len()) {
+                    let b = bytes[bytes.len() - back];
+                    if b >= 0xc2 {
+                        hold = back;
+                        break;
+                    }
+                    if b < 0x80 {
+                        break;
+                    }
+                }
+                let split = bytes.len() - hold;
+                let text = String::from_utf8_lossy(&bytes[..split]).into_owned();
+                self.pending_bytes = bytes[split..].to_vec();
+                text
+            }
+        }
+    }
+
+    fn decode_utf16(&mut self, little_endian: bool, last: bool) -> String {
+        let mut bytes = std::mem::take(&mut self.pending_bytes);
+        if !last && bytes.len() % 2 == 1 {
+            self.pending_bytes.push(bytes.pop().expect("odd length"));
+        }
+        let mut out = String::new();
+        for pair in bytes.as_chunks::<2>().0 {
+            let unit = if little_endian {
+                u16::from_le_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_be_bytes([pair[0], pair[1]])
+            };
+            if let Some(high) = self.pending_high_surrogate.take() {
+                if (0xdc00..0xe000).contains(&unit) {
+                    let cp = 0x10000 + (((high as u32) - 0xd800) << 10) + ((unit as u32) - 0xdc00);
+                    out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                    continue;
+                }
+                out.push('\u{fffd}');
+                // Fall through: `unit` still needs handling.
+            }
+            if (0xd800..0xdc00).contains(&unit) {
+                self.pending_high_surrogate = Some(unit);
+            } else {
+                out.push(char::from_u32(unit as u32).unwrap_or('\u{fffd}'));
+            }
+        }
+        if last && self.pending_high_surrogate.take().is_some() {
+            out.push('\u{fffd}');
+        }
+        out
+    }
 }
 
 fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
     let rel = entry_rel(ctx, root, path);
-    if let Some(ex) = &ctx.exclude {
-        if let Ok(canon) = fs::canonicalize(path) {
-            if &canon == ex {
-                return Ok(());
-            }
-        }
+    let meta = fs::symlink_metadata(path)?;
+    if is_excluded(ctx, path, &meta) {
+        return Ok(());
     }
     if ctx.result.entries.len() >= MAX_ENTRIES {
         return Err(std::io::Error::new(
@@ -1135,7 +1658,6 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
             format!("more than {MAX_ENTRIES} entries; refusing to scan"),
         ));
     }
-    let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         let target = fs::read_link(path)
             .map(|p| p.to_string_lossy().to_string())
@@ -1158,19 +1680,23 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     if !meta.is_file() {
+        let kind = special_type(&meta);
         ctx.result.findings.push(Finding {
             rule: "fs.special-file".into(),
             severity: Severity::Medium,
             path: rel.clone(),
             line: 1,
-            message: "Special file (fifo/device/socket), not scanned".into(),
+            message: format!("Special file ({kind}), not scanned"),
             snippet: String::new(),
             disabled: false,
         });
         let mut e = Entry::blank(rel, EntryKind::Other);
         e.mode = mode_of(&meta);
-        e.sha256 = sha256_hex(b"special-file");
-        e.unscanned = Some("special file".into());
+        // The exact type is part of the pinned hash and recorded in
+        // `special`: a FIFO swapped for a socket is drift.
+        e.sha256 = sha256_hex(format!("special-file:{kind}").as_bytes());
+        e.special = Some(kind.to_string());
+        e.unscanned = Some(format!("special file ({kind})"));
         e.rules = vec!["fs.special-file".into()];
         ctx.result.entries.push(e);
         return Ok(());
@@ -1193,7 +1719,7 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
     if executable {
         perms.insert("execute".into());
     }
-    if mode & 0o4000 != 0 {
+    if mode & 0o6000 != 0 {
         ctx.result.findings.push(Finding {
             rule: "fs.setuid".into(),
             severity: Severity::High,
@@ -1219,9 +1745,14 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
         entry.rules.push("fs.hardlink".into());
     }
 
-    // Stream the file: hash everything, collect up to MAX_COLLECT_BYTES.
-    // O_NONBLOCK + fstat: a path swapped for a FIFO after the metadata
-    // check must never hang the scan.
+    // Stream the file: hash everything, collect up to
+    // MAX_COLLECT_BYTES for parsing, and rule-scan the decoded text
+    // as it flows past — the whole file, not just the collected
+    // head, in its detected encoding, line by line with overlapping
+    // windows for very long lines. A payload past the collect limit
+    // or past a line-length cut-off is judged like any other.
+    // O_NONBLOCK + fstat: a path swapped for a FIFO after the
+    // metadata check must never hang the scan.
     let mut file = open_regular_file(path)?;
     // TOCTOU guard: the opened file must be the one we stat'ed.
     #[cfg(unix)]
@@ -1231,20 +1762,22 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
         if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("{} changed while scanning", path.display()),
+                format!(
+                    "{} changed while scanning",
+                    crate::report::display_path(path)
+                ),
             ));
         }
     }
+    let ext = ext_lower(path);
+    let ext_textual = TEXT_EXTS.contains(&ext.as_str());
     let mut hasher = Sha256::new();
     let mut collected: Vec<u8> = Vec::new();
-    let mut overflow_findings: Vec<Finding> = Vec::new();
-    let mut overflow_limiter = FindingLimiter::new();
-    // Line offset of the overflow region, counted once when the
-    // collect buffer fills — recounting it per overflow line made
-    // large files quadratic.
-    let mut collected_lines: Option<usize> = None;
-    let mut overflow_line_no = 0usize;
-    let mut pending: Vec<u8> = Vec::new();
+    let mut stream_findings: Vec<Finding> = Vec::new();
+    let mut limiter = FindingLimiter::new();
+    let mut decoder = StreamDecoder::new();
+    let mut scanner: Option<StreamScanner> = None;
+    let mut textual: Option<bool> = None;
     let mut total_read: u64 = 0;
     let mut buf = [0u8; 65536];
     loop {
@@ -1257,59 +1790,22 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
         if (collected.len() as u64) < MAX_COLLECT_BYTES {
             let take = ((MAX_COLLECT_BYTES as usize) - collected.len()).min(n);
             collected.extend_from_slice(&buf[..take]);
-            if take < n {
-                pending.extend_from_slice(&buf[take..n]);
+        }
+        if textual.is_none() {
+            textual = Some(ext_textual || looks_textual(&buf[..n]));
+            if textual == Some(true) {
+                scanner = Some(StreamScanner::new(&rel));
             }
-        } else {
-            pending.extend_from_slice(&buf[..n]);
         }
-        if pending.is_empty() {
-            continue;
-        }
-        let base_line = *collected_lines.get_or_insert_with(|| count_lines(&collected));
-        // Rule-scan the overflow region line by line. Every line is
-        // judged; the limiter only caps reported findings per rule,
-        // so padding cannot hide a later critical line.
-        let mut start = 0usize;
-        while let Some(pos) = pending[start..].iter().position(|b| *b == b'\n') {
-            let end = start + pos + 1;
-            overflow_line_no += 1;
-            let line = &pending[start..end.min(start + 262_144)];
-            let text = String::from_utf8_lossy(line);
-            scan_line_limited(
-                &rel,
-                base_line + overflow_line_no,
-                &text,
-                &mut overflow_findings,
-                &mut overflow_limiter,
-            );
-            start = end;
-        }
-        pending.drain(..start);
-        if pending.len() > 262_144 {
-            overflow_line_no += 1;
-            let text = String::from_utf8_lossy(&pending);
-            scan_line_limited(
-                &rel,
-                base_line + overflow_line_no,
-                &text,
-                &mut overflow_findings,
-                &mut overflow_limiter,
-            );
-            pending.clear();
+        if let Some(scanner) = scanner.as_mut() {
+            let text = decoder.feed(&buf[..n], false);
+            scanner.feed(&text, &mut stream_findings, &mut limiter);
         }
     }
-    if !pending.is_empty() {
-        let base_line = *collected_lines.get_or_insert_with(|| count_lines(&collected));
-        overflow_line_no += 1;
-        let text = String::from_utf8_lossy(&pending);
-        scan_line_limited(
-            &rel,
-            base_line + overflow_line_no,
-            &text,
-            &mut overflow_findings,
-            &mut overflow_limiter,
-        );
+    if let Some(scanner) = scanner.as_mut() {
+        let text = decoder.feed(&[], true);
+        scanner.feed(&text, &mut stream_findings, &mut limiter);
+        scanner.finish(&mut stream_findings, &mut limiter);
     }
     entry.size = total_read;
     entry.sha256 = hasher
@@ -1317,13 +1813,11 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+    let textual = textual.unwrap_or(ext_textual);
 
-    let ext = ext_lower(path);
-    let textual = TEXT_EXTS.contains(&ext.as_str()) || looks_textual(&collected);
-    let mut file_findings: Vec<Finding> = Vec::new();
+    let mut file_findings: Vec<Finding> = stream_findings;
     if textual {
         let text = decode(&collected);
-        file_findings = scan_text(&rel, &text);
         if entry.kind == EntryKind::Skill {
             let (name, description, dup) = frontmatter(&text);
             entry.name = name;
@@ -1353,7 +1847,10 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
         // A structured config larger than the collect limit may hide
         // its MCP section in the overflow: never call that clean.
         if entry.size > MAX_COLLECT_BYTES
-            && matches!(ext.as_str(), "json" | "jsonc" | "toml" | "yaml" | "yml")
+            && matches!(
+                ext.as_str(),
+                "json" | "jsonc" | "json5" | "toml" | "yaml" | "yml"
+            )
         {
             entry.unscanned =
                 Some("config larger than scan collect limit; parse may be partial".into());
@@ -1367,15 +1864,19 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
                 disabled: false,
             });
         }
-        if ext == "json" || ext == "jsonc" {
-            let (servers, mut mf, _parsed) = parse_mcp_json(&rel, &text);
-            if !servers.is_empty() {
+        let apply_servers =
+            |entry: &mut Entry, perms: &mut BTreeSet<String>, servers: Vec<McpServer>| {
                 entry.kind = EntryKind::McpConfig;
                 if servers.iter().any(|server| !server.disabled) {
                     perms.insert("shell".into());
                     perms.insert("network".into());
                 }
                 entry.mcp_servers = servers;
+            };
+        if ext == "json" || ext == "jsonc" {
+            let (servers, mut mf, _parsed) = parse_mcp_json(&rel, &text);
+            if !servers.is_empty() {
+                apply_servers(&mut entry, &mut perms, servers);
             } else if mentions_mcp
                 && !text.replace(' ', "").contains("\"mcpServers\":{}")
                 && !text.replace(' ', "").contains("\"servers\":{}")
@@ -1394,12 +1895,7 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
         } else if ext == "toml" || ext == "yaml" || ext == "yml" {
             let (servers, mut mf) = parse_mcp_text(&rel, &text);
             if !servers.is_empty() {
-                entry.kind = EntryKind::McpConfig;
-                if servers.iter().any(|server| !server.disabled) {
-                    perms.insert("shell".into());
-                    perms.insert("network".into());
-                }
-                entry.mcp_servers = servers;
+                apply_servers(&mut entry, &mut perms, servers);
             } else if mentions_mcp {
                 mf.push(Finding {
                     rule: "mcp.unparseable".into(),
@@ -1412,6 +1908,40 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
                 });
             }
             file_findings.append(&mut mf);
+        } else if !matches!(ext.as_str(), "md" | "markdown" | "mdc" | "rules")
+            && (text.contains("mcpServers")
+                || text.contains("mcp_servers")
+                || text.contains("context_servers")
+                || (name_lower.contains("mcp") && mentions_mcp))
+        {
+            // An MCP config under an unrecognised extension
+            // (mcp.json5, config.txt, ...) must not slip past just
+            // because of its name: parse it as JSON, then as
+            // TOML/YAML text, and fail closed when neither yields a
+            // server. Prose documents are exempt: a skill describing
+            // mcpServers is not itself a config.
+            let (servers, mut mf, _parsed) = parse_mcp_json(&rel, &text);
+            if !servers.is_empty() {
+                apply_servers(&mut entry, &mut perms, servers);
+                file_findings.append(&mut mf);
+            } else {
+                let (servers, mut mf2) = parse_mcp_text(&rel, &text);
+                if !servers.is_empty() {
+                    apply_servers(&mut entry, &mut perms, servers);
+                    file_findings.append(&mut mf2);
+                } else {
+                    file_findings.append(&mut mf);
+                    file_findings.push(Finding {
+                        rule: "mcp.unparseable".into(),
+                        severity: Severity::High,
+                        path: rel.clone(),
+                        line: 1,
+                        message: "Mentions MCP servers but no server could be extracted; refusing to treat it as clean".into(),
+                        snippet: String::new(),
+                        disabled: false,
+                    });
+                }
+            }
         }
     } else {
         entry.unscanned = Some("binary content".into());
@@ -1425,7 +1955,6 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
             disabled: false,
         });
     }
-    file_findings.extend(overflow_findings);
     for f in &file_findings {
         if f.disabled {
             continue;
@@ -1434,6 +1963,17 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
             perms.insert(p.into());
         }
     }
+    // Rules that only disabled servers produced, recorded so `sign`
+    // can apply the same disabled semantics as a fresh scan.
+    let mut disabled_rules: Vec<String> = file_findings
+        .iter()
+        .filter(|f| f.disabled)
+        .map(|f| f.rule.clone())
+        .filter(|rule| !file_findings.iter().any(|f| &f.rule == rule && !f.disabled))
+        .collect();
+    disabled_rules.sort();
+    disabled_rules.dedup();
+    entry.disabled_rules = disabled_rules;
     let mut rule_ids: BTreeSet<String> = entry.rules.iter().cloned().collect();
     rule_ids.extend(file_findings.iter().map(|f| f.rule.clone()));
     entry.rules = rule_ids.into_iter().collect();
@@ -1441,10 +1981,6 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
     ctx.result.findings.extend(file_findings);
     ctx.result.entries.push(entry);
     Ok(())
-}
-
-fn count_lines(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|b| **b == b'\n').count()
 }
 
 /// Escape one path component for the lock. On Unix a backslash is a
@@ -1539,7 +2075,7 @@ fn walk(ctx: &mut Ctx, root: &Path, dir: &Path, depth: usize) -> std::io::Result
             std::io::ErrorKind::InvalidData,
             format!(
                 "directory nesting deeper than {MAX_DEPTH} at {}",
-                dir.display()
+                crate::report::display_path(dir)
             ),
         ));
     }
@@ -1601,6 +2137,7 @@ fn walk(ctx: &mut Ctx, root: &Path, dir: &Path, depth: usize) -> std::io::Result
                     disabled: false,
                 });
                 let mut entry = Entry::blank(rel, EntryKind::Other);
+                entry.scan_error = true;
                 entry.sha256 = scan_error_placeholder_sha256();
                 entry.unscanned = Some(format!("scan error: {e}"));
                 entry.rules = vec!["scan.unscanned".into()];
@@ -1676,31 +2213,92 @@ fn scan_manifest_dir(ctx: &mut Ctx, root: &Path, dir: &Path, depth: usize) -> st
     }
     let mut rule_scanned = 0usize;
     let mut skipped_rule_scan = 0usize;
+    // Filesystem hazards inside the tree are findings in their own
+    // right, not just manifest-hash ingredients: a symlink out of
+    // the tree, a setuid binary or a FIFO in node_modules must be
+    // visible to policy, not only to drift detection.
+    let mut dep_rules: BTreeSet<String> = BTreeSet::new();
     for p in &files {
+        let meta = fs::symlink_metadata(p)?;
+        if is_excluded(ctx, p, &meta) {
+            continue;
+        }
         count += 1;
-        if count > MAX_ENTRIES {
+        ctx.manifest_files += 1;
+        if count > MAX_ENTRIES || ctx.manifest_files > MAX_ENTRIES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "too many files in dependency tree",
             ));
         }
-        let meta = fs::symlink_metadata(p)?;
         let sub = rel_string(dir, p);
+        let file_rel = entry_rel(ctx, root, p);
         manifest.update(sub.as_bytes());
         manifest.update(meta.len().to_le_bytes());
         manifest.update(mode_of(&meta).to_le_bytes());
-        if !meta.is_file() && !meta.file_type().is_symlink() {
-            manifest.update(b"special:");
-        }
         if meta.file_type().is_symlink() {
             let target = fs::read_link(p)
                 .map(|t| t.to_string_lossy().to_string())
                 .unwrap_or_default();
             manifest.update(b"symlink:");
             manifest.update(target.as_bytes());
+            dep_rules.insert("fs.symlink".into());
+            ctx.result.findings.push(Finding {
+                rule: "fs.symlink".into(),
+                severity: Severity::Medium,
+                path: file_rel,
+                line: 1,
+                message: format!(
+                    "Symlink to {} inside dependency tree (not followed)",
+                    rules::redact(&target)
+                ),
+                snippet: rules::redact(&target),
+                disabled: false,
+            });
             continue;
         }
-        if meta.is_file() {
+        if !meta.is_file() {
+            let kind = special_type(&meta);
+            manifest.update(b"special:");
+            manifest.update(kind.as_bytes());
+            dep_rules.insert("fs.special-file".into());
+            ctx.result.findings.push(Finding {
+                rule: "fs.special-file".into(),
+                severity: Severity::Medium,
+                path: file_rel,
+                line: 1,
+                message: format!("Special file ({kind}) inside dependency tree, not scanned"),
+                snippet: String::new(),
+                disabled: false,
+            });
+            continue;
+        }
+        // Scripts, executables and text/config files inside still
+        // get rule-scanned as entries.
+        let executable = mode_of(&meta) & 0o111 != 0;
+        let text_config = DEP_TEXT_EXTS.contains(&ext_lower(p).as_str());
+        let candidate = executable || classify(p) == EntryKind::Script || text_config;
+        let too_large = text_config
+            && !executable
+            && classify(p) != EntryKind::Script
+            && meta.len() > MAX_COLLECT_BYTES;
+        let will_scan = candidate && !too_large && rule_scanned < MAX_DEP_RULE_SCANNED;
+        if mode_of(&meta) & 0o6000 != 0 && !will_scan {
+            // A setuid/setgid file that will not be rule-scanned as
+            // an entry (non-executable, unknown type) still gets its
+            // finding here; a scanned entry reports its own.
+            dep_rules.insert("fs.setuid".into());
+            ctx.result.findings.push(Finding {
+                rule: "fs.setuid".into(),
+                severity: Severity::High,
+                path: file_rel,
+                line: 1,
+                message: "Setuid/setgid bit set inside dependency tree".into(),
+                snippet: String::new(),
+                disabled: false,
+            });
+        }
+        {
             let mut f = open_regular_file(p)?;
             let mut buf = [0u8; 65536];
             loop {
@@ -1710,22 +2308,13 @@ fn scan_manifest_dir(ctx: &mut Ctx, root: &Path, dir: &Path, depth: usize) -> st
                 }
                 manifest.update(&buf[..n]);
             }
-            // Scripts, executables and text/config files inside still
-            // get rule-scanned as entries.
-            let executable = mode_of(&meta) & 0o111 != 0;
-            let text_config = DEP_TEXT_EXTS.contains(&ext_lower(p).as_str());
-            let candidate = executable || classify(p) == EntryKind::Script || text_config;
-            if candidate {
-                let too_large = text_config
-                    && !executable
-                    && classify(p) != EntryKind::Script
-                    && meta.len() > MAX_COLLECT_BYTES;
-                if too_large || rule_scanned >= MAX_DEP_RULE_SCANNED {
-                    skipped_rule_scan += 1;
-                } else {
-                    rule_scanned += 1;
-                    scan_file(ctx, root, p)?;
-                }
+        }
+        if candidate {
+            if will_scan {
+                rule_scanned += 1;
+                scan_file(ctx, root, p)?;
+            } else {
+                skipped_rule_scan += 1;
             }
         }
     }
@@ -1751,7 +2340,12 @@ fn scan_manifest_dir(ctx: &mut Ctx, root: &Path, dir: &Path, depth: usize) -> st
     if let Ok(meta) = fs::symlink_metadata(dir) {
         e.mode = mode_of(&meta);
     }
-    e.rules = vec!["fs.dependency-tree".into()];
+    dep_rules.insert("fs.dependency-tree".into());
+    e.permissions = dep_rules
+        .iter()
+        .filter_map(|rule| rules::permission_for(rule).map(str::to_string))
+        .collect();
+    e.rules = dep_rules.into_iter().collect();
     e.unscanned = Some("dependency tree pinned by manifest".into());
     if skipped_rule_scan > 0 {
         ctx.result.findings.push(Finding {
@@ -1766,6 +2360,7 @@ fn scan_manifest_dir(ctx: &mut Ctx, root: &Path, dir: &Path, depth: usize) -> st
             disabled: false,
         });
         e.rules.push("scan.unscanned".into());
+        e.rules.sort();
         e.unscanned = Some(format!(
             "dependency tree pinned by manifest; {skipped_rule_scan} file(s) not rule-scanned (bound)"
         ));
@@ -1788,17 +2383,36 @@ pub fn scan_roots_excluding(
     exclude: Option<&Path>,
 ) -> std::io::Result<ScanResult> {
     let mut result = ScanResult::default();
-    let exclude = exclude.and_then(|p| fs::canonicalize(p).ok());
+    let exclude_canon = exclude.and_then(|p| fs::canonicalize(p).ok());
+    // Lexical form via the canonical parent, so a not-yet-written or
+    // dangling-symlink lock path still matches the tree entry that
+    // sits exactly there.
+    let exclude_lexical = exclude.map(|p| {
+        let parent = p
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        match (fs::canonicalize(parent), p.file_name()) {
+            (Ok(dir), Some(name)) => dir.join(name),
+            _ => lexical_absolute(p),
+        }
+    });
     // Canonical root order: the order roots were typed in must not
     // change entry prefixes, or swapping two roots would look like
     // drift. Sorting by canonical path keeps prefixes stable; a
     // single root keeps the unprefixed paths older locks use.
     let mut canon_roots: Vec<PathBuf> = Vec::with_capacity(roots.len());
     for root in roots {
-        canon_roots.push(fs::canonicalize(root)?);
+        canon_roots.push(fs::canonicalize(root).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("cannot access {}: {e}", crate::report::display_path(root)),
+            )
+        })?);
     }
     canon_roots.sort();
     let multi = canon_roots.len() > 1;
+    let mut manifest_files = 0usize;
     for (idx, canon) in canon_roots.iter().enumerate() {
         let prefix = if multi {
             let name = canon
@@ -1811,7 +2425,9 @@ pub fn scan_roots_excluding(
         };
         let mut ctx = Ctx {
             prefix,
-            exclude: exclude.clone(),
+            exclude: exclude_canon.clone(),
+            exclude_lexical: exclude_lexical.clone(),
+            manifest_files,
             result: &mut result,
         };
         if canon.is_dir() {
@@ -1820,6 +2436,7 @@ pub fn scan_roots_excluding(
             let parent = canon.parent().unwrap_or(Path::new(".")).to_path_buf();
             scan_file(&mut ctx, &parent, canon)?;
         }
+        manifest_files = ctx.manifest_files;
     }
     result.entries.sort_by(|a, b| a.path.cmp(&b.path));
     for w in result.entries.windows(2) {

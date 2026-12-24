@@ -12,8 +12,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # Build from a pinned release/tag of kancil-guard, or install a
-      # checksummed release binary. Do not build from the PR tree.
+      # Build from a pinned release/tag of kancil-guard. No prebuilt
+      # binaries are published yet; if that changes, only install a
+      # release binary after verifying its published SHA-256 checksum.
+      # Do not build from the PR tree.
       - name: Build kancil-guard (pinned)
         run: |
           git clone --depth 1 --branch v0.1.0 https://github.com/jacksonsaifudin/kancil-guard /tmp/kancil-guard
@@ -29,6 +31,9 @@ jobs:
         env:
           MIN_GENERATION: ${{ vars.KANCIL_GUARD_MIN_GENERATION }}
         run: |
+          # --preset must match the preset the lock was created with
+          # (this example assumes balanced; use strict if the lock was
+          # made with --preset strict, or verify will refuse it).
           args=(
             verify
             --lock skills.lock

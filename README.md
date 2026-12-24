@@ -11,7 +11,11 @@ surface, in one small offline binary: no uploads, no account.
 ## Install
 
 Linux and macOS. Key generation reads `/dev/urandom` and file modes
-are pinned Unix-style, so Windows is not supported yet.
+are pinned Unix-style, so Windows is not supported yet (see
+[Roadmap](#roadmap)).
+
+No prebuilt binaries are published yet, so install from source. You
+need a Rust toolchain (`cargo`) and `git`:
 
 ```sh
 git clone https://github.com/jacksonsaifudin/kancil-guard
@@ -20,39 +24,103 @@ cargo install --path . --locked
 kancil-guard --version
 ```
 
-Or just try it on the bundled demo skill:
+`--locked` builds with the exact dependency versions in `Cargo.lock`.
+The binary lands in `~/.cargo/bin`, so make sure that directory is on
+your `PATH`.
+
+Or just try it on the bundled demo skill, without installing:
 
 ```sh
 cargo run --release -- scan examples/demo-skill
 ```
 
-## Quick start
+When prebuilt release binaries are published, each release should
+ship a SHA-256 checksum file next to the assets. Before running a
+downloaded binary, verify it against that checksum (adjust the file
+name below to the one the release provides) — on Linux:
 
 ```sh
-# Look before you approve
-kancil-guard scan ~/.claude/skills .mcp.json
-
-# Pin the approved state
-kancil-guard lock ~/.claude/skills .mcp.json
-
-# Later, or in CI: fail if anything drifted
-kancil-guard verify
+sha256sum -c SHA256SUMS
 ```
 
-To also stop whoever can edit `skills.lock` from quietly re-pinning a
-tampered tree, sign the lock (see [Signing](#signing-skills-lock)):
+On macOS, use `shasum -a 256 -c SHA256SUMS` instead. Only run the
+binary if the check reports `OK` for the file you downloaded; a
+mismatch means the download is corrupt or was tampered with, and it
+should be deleted, not run. Until such assets exist, building from
+source as above is the supported install path.
+
+## Quick start
+
+The recommended flow pins a **signed** lock under a policy preset, so
+whoever can edit `skills.lock` cannot quietly re-pin a tampered tree.
+Adjust the paths to the skills and MCP configs you actually use:
 
 ```sh
-kancil-guard keygen                              # once; keep the key private
-kancil-guard lock --sign-key kancil-guard.key ~/.claude/skills .mcp.json
+# 1. Look before you approve
+kancil-guard scan ~/.claude/skills .mcp.json
+
+# 2. Once: create your signing key. Keep kancil-guard.key private,
+#    outside the scanned tree, and never commit it.
+kancil-guard keygen
+
+# 3. Pin the approved state, signed, under the strict preset
+kancil-guard lock --preset strict --sign-key kancil-guard.key \
+  ~/.claude/skills .mcp.json
+
+# 4. Later, or in CI: fail if anything drifted, and require your key
 kancil-guard verify --require-signature --pubkey kancil-guard.key.pub
 ```
 
+`strict` refuses high-severity findings, prompt injection,
+unpinned or plain-HTTP MCP servers, and anything it cannot scan
+(binaries, dependency trees such as `node_modules`). If your tree
+legitimately contains those, use `--preset balanced` in step 3
+instead — it still refuses critical findings, secret access and
+exfiltration patterns, and the lock is still signed. See
+[Policy presets](#policy-presets) and
+[Signing](#signing-skills-lock). An unsigned lock
+(`kancil-guard lock <path>...` with no key) still works, but anyone
+who can edit the lock can re-pin a changed tree, so it is not the
+recommended default.
+
+## Mulai cepat (Bahasa Indonesia)
+
+Alur yang disarankan: kunci keadaan yang disetujui dalam
+`skills.lock` yang **ditandatangani**, lalu periksa lagi nanti.
+Sesuaikan path dengan skill dan konfigurasi MCP yang kamu pakai:
+
+```sh
+# 1. Lihat dulu sebelum menyetujui
+kancil-guard scan ~/.claude/skills .mcp.json
+
+# 2. Sekali saja: buat kunci penandatangan. Simpan kancil-guard.key
+#    secara privat, di luar pohon yang dipindai, jangan di-commit.
+kancil-guard keygen
+
+# 3. Kunci keadaan yang disetujui, ditandatangani, preset strict
+kancil-guard lock --preset strict --sign-key kancil-guard.key \
+  ~/.claude/skills .mcp.json
+
+# 4. Nanti, atau di CI: gagal bila ada yang berubah, wajib tanda
+#    tangan dari kuncimu
+kancil-guard verify --require-signature --pubkey kancil-guard.key.pub
+```
+
+Preset `strict` menolak temuan tingkat tinggi, injeksi prompt,
+server MCP yang tidak terpin atau memakai HTTP polos, dan apa pun
+yang tidak bisa dipindai. Bila pohonmu memang berisi berkas seperti
+itu, pakai `--preset balanced` pada langkah 3 — lock tetap
+ditandatangani. `verify` keluar dengan kode `2` dan menyebutkan apa
+yang berubah.
+
 `verify` exits `2` and names what changed: added/removed files, content
 hashes, skill name/description swaps, new permissions, new findings,
-executable-bit flips, and MCP server command changes. Roots are stored
-as given (relative roots stay portable; a symlinked root is
-re-resolved at verify time, so retargeting it is drift). Explicit
+executable-bit flips, and MCP server command changes. A relative root
+is stored relative to the lock file's directory, so verify scans the
+same tree from any working directory (a symlinked root is re-resolved
+at verify time, so retargeting it is drift). The lock file itself is
+written mode `0600` on Unix; it is meant to be committed, and a git
+checkout normalises the mode. Explicit
 verify paths must match the recorded roots — pass `--relocate` when
 the tree legitimately moved. A lock that exists but does not validate
 is an alarm (exit `2`), not an infra error. See
@@ -72,8 +140,8 @@ Deterministic rules over skill text, scripts and MCP configs:
 - remote code execution (`curl | sh`, `eval`, base64 decode-and-run)
 - destructive commands, persistence (crontab, shell rc files)
 - MCP shapes (JSON/JSONC/TOML/YAML, `mcpServers`/`servers`/OpenCode
-  schemas, all merged if several are present; shell/env wrappers
-  unwrapped): unpinned
+  schemas, all merged if several are present; shell/env/timeout/volta
+  wrappers unwrapped): unpinned
   `npx -y` / `uvx` / `pnpm dlx` / `docker run :latest` servers, plain-HTTP URLs,
   secret env vars handed to a server (names only; command args, URLs and
   descriptions are redacted before pinning, so the lock is safe to commit)
@@ -108,12 +176,39 @@ kancil-guard scan --format sarif ./skills > results.sarif
 kancil-guard scan --fail-on medium ./skills   # exit 1 at medium+
 ```
 
-Exit codes: `0` clean, `1` findings at/above `--fail-on` (default
-`high`) or a policy violation, `2` verify drift, a policy
-violation/mismatch, a missing/invalid lock signature, or a failed
-anti-rollback check (rolled back, forked, expired, below the pinned
-generation), `3` usage/IO error. Snippets in reports have secret-looking tokens
-redacted, so a report is safe to share.
+Snippets in reports have secret-looking tokens redacted, so a report
+is safe to share.
+
+### Exit codes
+
+Scripts and CI should branch on the exit code, not on the wording of
+the text output:
+
+| Code | Meaning | Typical commands |
+| --- | --- | --- |
+| `0` | Clean / verified / done | `scan` with no findings at/above the threshold, `verify` with no drift, successful `lock`, `keygen`, `sign`, `--help`, `--version` |
+| `1` | Findings or a policy refusal | `scan` findings at/above `--fail-on` (default `high`) or a policy violation; `lock` refusing to pin (policy violation, a policy that requires a signature but no `--sign-key` was given, or a path that could not be scanned); `sign` refusing a lock that violates its own embedded policy |
+| `2` | Verify alarm: do not trust the tree or the lock | Drift from the pinned state, a policy violation or a policy that differs from the one embedded in the lock, a missing/invalid/wrong-key signature when one is required, a failed anti-rollback check (rolled back, forked, expired, issued implausibly far in the future, below `--min-generation`, or a digest mismatch), or a `skills.lock` that exists but does not validate |
+| `3` | Usage or I/O error: the check did not run | Unknown command or option, a missing path or lock file, an unreadable file, or a lock output that already exists and is not a valid `skills.lock` |
+
+Note the split between `2` and `3` for the lock itself: a lock file
+that is missing or unreadable is an I/O error (`3`), while a lock
+that exists but is malformed or tampered with is an alarm (`2`).
+
+### Machine-readable output
+
+What exists today:
+
+- `scan --format sarif` writes SARIF 2.1.0 JSON (findings as SARIF
+  results; policy violations ride along as `policy.violation`
+  results), which GitHub code scanning and other SARIF consumers can
+  ingest.
+- `skills.lock` itself is JSON, meant to be committed and diffed.
+- The exit codes above are the stable gating signal for CI.
+
+There is no `--format json` for `scan` or `verify` today, and the
+human-readable text output is not a stable interface — do not parse
+it. Use SARIF for findings and the exit code for pass/fail.
 
 ## Policy presets
 
@@ -276,12 +371,66 @@ generation — the mark stops replay of old approvals, not new ones.
 ## Build
 
 ```sh
-cargo build --release
+cargo build --release --locked
+cargo test --locked
 ```
 
 Rust, four dependencies (`serde`, `serde_json`, `sha2`,
 `ed25519-dalek`). Works fully offline; key generation reads
-`/dev/urandom`.
+`/dev/urandom`. The test suite currently has 126 tests, and the
+release binary is about 1.1 MiB (1,204,488 bytes measured on Linux
+x86_64; the exact size varies by platform and toolchain). The CI
+workflow in `.github/workflows/ci.yml` is configured to run
+formatting, clippy, the test suite and a release build on Ubuntu and
+macOS, plus secret-scanning and dependency-audit jobs.
+
+## Roadmap
+
+- **Prebuilt binaries.** Not published yet — install from source for
+  now (see [Install](#install)). The plan is per-platform release
+  assets with a SHA-256 checksum file, so a downloaded binary can be
+  verified before it is run.
+- **Windows.** Not supported yet. Key generation reads
+  `/dev/urandom`, the private key's protection relies on Unix file
+  modes (`0600`), and drift detection pins Unix notions such as the
+  executable bit and symlinks. Supporting Windows means replacing
+  those with the platform equivalents — an OS random source, ACLs
+  for the key file, and a considered mapping for executable bits,
+  symlinks and path handling — and adding a Windows CI runner before
+  support is claimed. Until then, run kancil-guard on Linux or macOS
+  (including in CI) to check a tree that will be used on Windows.
+
+## Glossary
+
+- **Skill** — a bundle of instructions and often scripts (for
+  example a `SKILL.md` plus helpers) that an agent loads and follows
+  with your permissions.
+- **MCP** — Model Context Protocol: a standard way for an agent to
+  connect to external tool servers. An MCP config names the command
+  or URL of each server, so a changed config can change what code
+  your agent runs.
+- **Lockfile** — here, `skills.lock`: the committed JSON record of
+  exactly what was approved (hashes, permissions, findings, policy),
+  so later changes can be detected instead of silently accepted.
+- **Drift** — any difference between the tree as it is now and the
+  state pinned in the lockfile: added, removed or changed files,
+  new permissions or findings, changed MCP commands, and so on.
+  `verify` exits `2` on drift.
+- **Generation** — a counter stamped into each signed lock,
+  increasing by one with every new approval and chained to the lock
+  it replaced. Pinning a minimum generation (or recording a
+  high-water mark) is what stops an old tree plus its old signed
+  lock from being replayed.
+- **Preset** — a named policy bar (`observe`, `balanced`, `strict`)
+  deciding which findings refuse a lock. The chosen policy is
+  embedded in the lock and covered by the signature, so `verify`
+  re-applies exactly the bar that was approved.
+- **SARIF** — Static Analysis Results Interchange Format, a standard
+  JSON format for scanner findings. `scan --format sarif` emits
+  SARIF 2.1.0 for tools such as GitHub code scanning.
+- **Ed25519** — the digital-signature scheme used to sign
+  `skills.lock`. The private key signs; anyone with the public key
+  (`.pub` file) can check the signature but cannot forge one.
 
 ## License
 

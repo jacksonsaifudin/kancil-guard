@@ -8,6 +8,31 @@ use kancil_guard::state::{self, VerifyState};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+// Output goes through helpers that ignore write errors: a closed
+// pipe (`scan ... | head`) must not panic with exit 101; the exit
+// code still reports the command's own result.
+macro_rules! print {
+    ($($arg:tt)*) => {
+        report::write_stdout(&format!($($arg)*))
+    };
+}
+macro_rules! println {
+    () => {
+        report::write_stdout("\n")
+    };
+    ($($arg:tt)*) => {
+        report::write_stdout(&format!("{}\n", format!($($arg)*)))
+    };
+}
+macro_rules! eprintln {
+    () => {
+        report::write_stderr("\n")
+    };
+    ($($arg:tt)*) => {
+        report::write_stderr(&format!("{}\n", format!($($arg)*)))
+    };
+}
+
 const USAGE: &str = "\
 kancil-guard — scan agent skills & MCP configs, pin them in skills.lock
 
@@ -105,6 +130,9 @@ EXIT CODES:
      signature is missing/invalid, or an anti-rollback check failed
      (rolled back, forked, expired, or below the pinned generation)
   3  usage or I/O error
+A closed output pipe does not change the exit code. The lock file
+is written mode 0600 on Unix (it is meant to be committed; a git
+checkout normalises the mode).
 
 Everything runs locally. Nothing is uploaded.
 ";
@@ -333,14 +361,13 @@ fn parse(argv: &[std::ffi::OsString]) -> Result<Args, String> {
             "-h" | "--help" | "-V" | "--version" => {
                 return Err(format!("{a} is only valid as the sole argument"))
             }
-            _ if a.starts_with('-')
-                && !args.cmd.is_empty()
-                && args.paths.is_empty()
-                && a.len() > 1
-                && !Path::new(&a).exists() =>
-            {
+            // An unknown option is refused wherever it appears: after
+            // a path it must not silently become another path. Paths
+            // starting with - go after the -- separator.
+            _ if a.starts_with('-') && a.len() > 1 => {
                 return Err(format!(
-                    "unknown option: {a} (use -- before paths starting with -)"
+                    "unknown option: {} (use -- before paths starting with -)",
+                    report::sanitize(&a)
                 ))
             }
             _ if args.cmd.is_empty() => args.cmd = a.clone(),
@@ -410,15 +437,87 @@ fn decode_root(stored: &str) -> PathBuf {
     PathBuf::from(stored)
 }
 
+/// Lexically absolutise and normalise a path (no symlink resolution,
+/// so a symlinked root stays a symlink and retargeting it is drift).
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Path of `target` relative to directory `base` (both absolute),
+/// using `..` components as needed.
+fn relative_from(base: &Path, target: &Path) -> PathBuf {
+    let base_parts: Vec<std::ffi::OsString> = base
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let target_parts: Vec<std::ffi::OsString> = target
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut common = 0;
+    while common < base_parts.len()
+        && common < target_parts.len()
+        && base_parts[common] == target_parts[common]
+    {
+        common += 1;
+    }
+    let mut out = PathBuf::new();
+    for _ in common..base_parts.len() {
+        out.push("..");
+    }
+    for part in &target_parts[common..] {
+        out.push(part);
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
 /// Root strings for the lock, in canonical-path order so re-locking
 /// with the roots typed in a different order produces the same lock
 /// roots (and the same entry prefixes) instead of false drift.
-fn sorted_root_strings(paths: &[PathBuf]) -> Result<Vec<String>, String> {
+///
+/// A relative root is stored relative to the lock file's directory,
+/// not to the caller's cwd at lock time: `lock --out sub/skills.lock
+/// sub/tree` records `tree`, and verify — which resolves stored
+/// roots against the lock's directory — scans the same tree from
+/// any cwd. Storing it as typed would make verify scan
+/// `sub/sub/tree`, a different tree an attacker could plant.
+fn sorted_root_strings(paths: &[PathBuf], out: &Path) -> Result<Vec<String>, String> {
+    let lock_parent = out
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let lock_dir = std::fs::canonicalize(lock_parent)
+        .map_err(|e| format!("cannot access lock directory {}: {e}", disp(lock_parent)))?;
     let mut pairs: Vec<(PathBuf, String)> = Vec::with_capacity(paths.len());
     for p in paths {
         let canon =
-            std::fs::canonicalize(p).map_err(|e| format!("cannot access {}: {e}", p.display()))?;
-        pairs.push((canon, encode_root(p)));
+            std::fs::canonicalize(p).map_err(|e| format!("cannot access {}: {e}", disp(p)))?;
+        let stored = if p.is_absolute() {
+            encode_root(p)
+        } else {
+            encode_root(&relative_from(&lock_dir, &lexical_absolute(p)))
+        };
+        pairs.push((canon, stored));
     }
     pairs.sort();
     Ok(pairs.into_iter().map(|(_, stored)| stored).collect())
@@ -429,15 +528,15 @@ fn sorted_root_strings(paths: &[PathBuf]) -> Result<Vec<String>, String> {
 /// lock, and anyone reading the tree could take the key itself.
 fn refuse_key_inside_roots(key: &Path, roots: &[PathBuf]) -> Result<(), String> {
     let key_canon = std::fs::canonicalize(key)
-        .map_err(|e| format!("cannot access signing key {}: {e}", key.display()))?;
+        .map_err(|e| format!("cannot access signing key {}: {e}", disp(key)))?;
     for root in roots {
         let root_canon = std::fs::canonicalize(root)
-            .map_err(|e| format!("cannot access {}: {e}", root.display()))?;
+            .map_err(|e| format!("cannot access {}: {e}", disp(root)))?;
         if key_canon == root_canon || key_canon.starts_with(&root_canon) {
             return Err(format!(
                 "signing key {} is inside scanned root {}; move the private key outside the tree it signs",
-                key.display(),
-                root.display()
+                disp(key),
+                disp(root)
             ));
         }
     }
@@ -487,12 +586,12 @@ fn resolved_path(path: &Path) -> Result<PathBuf, String> {
         .unwrap_or(Path::new("."));
     let name = path
         .file_name()
-        .ok_or_else(|| format!("{} does not name a file", path.display()))?;
+        .ok_or_else(|| format!("{} does not name a file", disp(path)))?;
     let dir = std::fs::canonicalize(parent).map_err(|e| {
         format!(
             "cannot access directory {} for {}: {e}",
-            parent.display(),
-            path.display()
+            disp(parent),
+            disp(path)
         )
     })?;
     Ok(dir.join(name))
@@ -527,7 +626,7 @@ fn refuse_state_location(
             return Err(format!(
                 "verify state {} is inside scanned root {}; keep the state outside the tree it guards",
                 disp(state_path),
-                root.display()
+                disp(root)
             ));
         }
     }
@@ -607,8 +706,8 @@ fn warn_policy_inside_roots(args: &Args, roots: &[PathBuf]) {
             if policy_canon.starts_with(&root_canon) {
                 eprintln!(
                     "warning: policy file {} is inside scanned root {}; it will be pinned, but a tree supplying its own policy bar should be reviewed",
-                    policy_path.display(),
-                    root.display()
+                    disp(policy_path),
+                    disp(root)
                 );
                 return;
             }
@@ -731,8 +830,8 @@ fn run(args: Args) -> Result<u8, String> {
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("kancil-guard.key"));
             let generated = signing::generate_key(&out)?;
-            println!("wrote private key {} (keep it private)", out.display());
-            println!("wrote public key {}", generated.public_path.display());
+            println!("wrote private key {} (keep it private)", disp(&out));
+            println!("wrote public key {}", disp(&generated.public_path));
             println!("public_key: {}", generated.public_key_hex);
             println!("fingerprint: {}", generated.fingerprint);
             println!("warning: never commit the private key; anyone holding it can sign a skills.lock as you");
@@ -782,7 +881,7 @@ fn run(args: Args) -> Result<u8, String> {
                     Err(e) => {
                         return Err(format!(
                             "{} exists and is not a valid skills.lock ({e}); refusing to overwrite it (delete it by hand if replacing it is intended)",
-                            out.display()
+                            disp(&out)
                         ));
                     }
                 }
@@ -815,7 +914,7 @@ fn run(args: Args) -> Result<u8, String> {
                                 if block.public_key.to_ascii_lowercase() != new_public {
                                     eprintln!(
                                         "warning: {} was signed by a different key (fingerprint {}) than the new signing key (fingerprint {}); continuing its generation chain under the new signer",
-                                        out.display(),
+                                        disp(&out),
                                         signing::fingerprint_of_hex(&block.public_key)
                                             .unwrap_or_default(),
                                         signing::fingerprint(&key.verifying_key().to_bytes())
@@ -826,7 +925,7 @@ fn run(args: Args) -> Result<u8, String> {
                                 previous_generation.checked_add(1).ok_or_else(|| {
                                     format!(
                                         "{} is already at the maximum generation; refusing to wrap it",
-                                        out.display()
+                                        disp(&out)
                                     )
                                 })?,
                                 Some(lock_digest(previous)),
@@ -836,7 +935,7 @@ fn run(args: Args) -> Result<u8, String> {
                         (false, Some(claimed)) => {
                             eprintln!(
                                 "warning: {} is unsigned or its signature is invalid, so its claimed generation {claimed} is not inherited; starting a new generation chain at 1",
-                                out.display()
+                                disp(&out)
                             );
                             (1, None)
                         }
@@ -844,11 +943,12 @@ fn run(args: Args) -> Result<u8, String> {
                     }
                 }
             };
-            // Store roots as given (relative stays portable, a
-            // symlinked root is re-resolved at verify time so
-            // retargeting it is drift), in canonical order so the
-            // order they were typed in cannot create false drift.
-            let roots = sorted_root_strings(&args.paths)?;
+            // Store roots bound to the lock's directory (relative
+            // roots stay portable with the lock; a symlinked root
+            // is re-resolved at verify time so retargeting it is
+            // drift), in canonical order so the order they were
+            // typed in cannot create false drift.
+            let roots = sorted_root_strings(&args.paths, &out)?;
             let scan = scan_roots_excluding(&args.paths, Some(&out)).map_err(|e| e.to_string())?;
             // Show what is being approved before pinning it.
             print!("{}", report::text(&scan));
@@ -911,10 +1011,10 @@ fn run(args: Args) -> Result<u8, String> {
                 .as_ref()
                 .map(|key| signing::sign_lockfile(&mut lock, key));
             lock.write(&out)
-                .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+                .map_err(|e| format!("cannot write {}: {e}", disp(&out)))?;
             println!(
                 "wrote {} ({} entries pinned, generation {generation})",
-                out.display(),
+                disp(&out),
                 lock.entries.len()
             );
             println!("lock digest: {}", lock_digest(&lock));
@@ -929,7 +1029,7 @@ fn run(args: Args) -> Result<u8, String> {
             } else if replacing_signed {
                 eprintln!(
                     "warning: {} was signed before and is now unsigned; sign it again or verify will warn",
-                    out.display()
+                    disp(&out)
                 );
             }
             if let Some(previous) = &previous_policy {
@@ -941,7 +1041,7 @@ fn run(args: Args) -> Result<u8, String> {
                 if changed {
                     eprintln!(
                         "warning: policy embedded in {} changed ({} -> {}); anti-downgrade only holds if CI pins --preset/--policy and --pubkey",
-                        out.display(),
+                        disp(&out),
                         previous.as_ref().map(|p| p.name.as_str()).unwrap_or("none"),
                         policy.as_ref().map(|p| p.name.as_str()).unwrap_or("none")
                     );
@@ -977,6 +1077,27 @@ fn run(args: Args) -> Result<u8, String> {
                     print!("{}", policy::violations_text(embedded, &violations));
                     eprintln!("refusing to sign: the lock violates its own embedded policy");
                     return Ok(1);
+                }
+            }
+            // Replacing a signature is never silent: a different
+            // signer is a key rotation or a foreign approval, and an
+            // invalid existing signature means the lock was edited
+            // after it was signed.
+            if let Some(existing) = &lock.signature {
+                let new_public = signing::hex_encode(&key.verifying_key().to_bytes());
+                if existing.public_key.to_ascii_lowercase() != new_public {
+                    eprintln!(
+                        "warning: {} was signed by a different key (fingerprint {}) than the new signing key (fingerprint {}); replacing its signature",
+                        disp(&args.lock),
+                        signing::fingerprint_of_hex(&existing.public_key)
+                            .unwrap_or_default(),
+                        signing::fingerprint(&key.verifying_key().to_bytes())
+                    );
+                } else if matches!(signing::check_signature(&lock), SignatureCheck::Invalid) {
+                    eprintln!(
+                        "warning: the existing signature on {} does not verify (the lock was edited after signing); signing the current contents",
+                        disp(&args.lock)
+                    );
                 }
             }
             let fingerprint = signing::sign_lockfile(&mut lock, &key);

@@ -29,12 +29,44 @@ pub fn sanitize_multiline(s: &str) -> String {
 }
 
 fn md_escape(s: &str) -> String {
+    // Escape HTML as well as Markdown: a file named
+    // `<img src=x onerror=...>` must stay inert text in a rendered
+    // report, not become markup.
     sanitize(s)
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
         .replace('\\', "\\\\")
         .replace('|', "\\|")
         .replace('`', "'")
         .replace('[', "\\[")
         .replace(']', "\\]")
+}
+
+/// A filesystem path rendered for a message, sanitized: a hostile
+/// file name (escape sequences, newlines) must not inject terminal
+/// escapes or fake log lines through a warning or error.
+pub fn display_path(path: &std::path::Path) -> String {
+    sanitize(&path.display().to_string())
+}
+
+/// Write to stdout/stderr ignoring write errors. A closed pipe
+/// (`kancil-guard scan ... | head`) is not a crash: the command's
+/// exit code still reports its result, and no panic (exit 101)
+/// escapes. Other write errors are likewise not allowed to mask
+/// the result code.
+pub fn write_stdout(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
+}
+
+pub fn write_stderr(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stderr().lock();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
 }
 
 pub fn summary_line(scan: &ScanResult) -> String {

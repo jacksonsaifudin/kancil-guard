@@ -57,37 +57,52 @@ pub fn read_state(path: &Path) -> Result<Option<VerifyState>, String> {
         Err(e) => {
             return Err(format!(
                 "cannot inspect verify state {}: {e}",
-                path.display()
+                crate::report::display_path(path)
             ))
         }
     }
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("verify state {} is unreadable: {e}", path.display()))?;
+    let meta = std::fs::metadata(path).map_err(|e| {
+        format!(
+            "verify state {} is unreadable: {e}",
+            crate::report::display_path(path)
+        )
+    })?;
     if !meta.is_file() {
         return Err(format!(
             "verify state {} is not a regular file",
-            path.display()
+            crate::report::display_path(path)
         ));
     }
     if meta.len() > MAX_STATE_BYTES {
         return Err(format!(
             "verify state {} is implausibly large",
-            path.display()
+            crate::report::display_path(path)
         ));
     }
-    let text = crate::read_bounded_text(path, MAX_STATE_BYTES)
-        .map_err(|e| format!("verify state {} is unreadable: {e}", path.display()))?;
+    let text = crate::read_bounded_text(path, MAX_STATE_BYTES).map_err(|e| {
+        format!(
+            "verify state {} is unreadable: {e}",
+            crate::report::display_path(path)
+        )
+    })?;
     if crate::has_duplicate_keys(&text) {
         return Err(format!(
             "verify state {} has duplicate JSON keys",
-            path.display()
+            crate::report::display_path(path)
         ));
     }
-    let state: VerifyState = serde_json::from_str(&text)
-        .map_err(|e| format!("verify state {} is malformed: {e}", path.display()))?;
-    state
-        .validate()
-        .map_err(|e| format!("verify state {} is malformed: {e}", path.display()))?;
+    let state: VerifyState = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "verify state {} is malformed: {e}",
+            crate::report::display_path(path)
+        )
+    })?;
+    state.validate().map_err(|e| {
+        format!(
+            "verify state {} is malformed: {e}",
+            crate::report::display_path(path)
+        )
+    })?;
     Ok(Some(state))
 }
 
@@ -151,8 +166,8 @@ pub fn lock_state_with_timeout(
                         std::io::ErrorKind::TimedOut,
                         format!(
                             "verify state {} is locked by another process ({}); if no verify is running, remove the stale lock file by hand",
-                            path.display(),
-                            lock_path.display()
+                            crate::report::display_path(path),
+                            crate::report::display_path(&lock_path)
                         ),
                     ));
                 }
