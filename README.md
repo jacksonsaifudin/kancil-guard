@@ -432,6 +432,17 @@ macOS, plus secret-scanning and dependency-audit jobs.
   `skills.lock`. The private key signs; anyone with the public key
   (`.pub` file) can check the signature but cannot forge one.
 
+## The Kancil family
+
+- **[Kancil](https://github.com/jacksonsaifudin/kancil)** — a small Rust
+  agent runtime with hard budget caps, no double spending after a crash,
+  exact-action approvals, and a tamper-evident audit log.
+- **Kancil Guard** (this repo) — pin approved skills and MCP configs in a
+  signed `skills.lock` and alarm on drift.
+- **[Kancil Preflight](https://github.com/jacksonsaifudin/kancil/tree/main/preflight)**
+  — a pre-launch audit checklist and report generator for AI-built apps
+  and agents.
+
 ## License
 
 Apache-2.0
