@@ -641,7 +641,8 @@ fn is_exactly_pinned(spec: &str) -> bool {
         return true;
     }
     if let Some((_, v)) = spec.rsplit_once("==") {
-        return v.chars().next().is_some_and(|c| c.is_ascii_digit());
+        // `==1.*` and `==1,>=0` still float.
+        return v.chars().next().is_some_and(|c| c.is_ascii_digit()) && !v.contains(['*', ',']);
     }
     // pkg@1.2.3 (exact) counts; pkg@latest, pkg@1, pkg@^1 do not.
     if let Some(at) = spec.rfind('@') {
@@ -666,6 +667,79 @@ fn is_exactly_pinned(spec: &str) -> bool {
                 .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
     }
     false
+}
+
+/// The image of `docker run`. An unknown flag yields `None` (treated as
+/// unpinned), because its value could pose as a pinned image.
+fn docker_image(args: &[String]) -> Option<&str> {
+    const VALUE: &[&str] = &[
+        "-e",
+        "--env",
+        "--env-file",
+        "-v",
+        "--volume",
+        "--mount",
+        "-p",
+        "--publish",
+        "--name",
+        "--network",
+        "--platform",
+        "-u",
+        "--user",
+        "-w",
+        "--workdir",
+        "--entrypoint",
+        "-l",
+        "--label",
+        "-h",
+        "--hostname",
+        "-m",
+        "--memory",
+        "--cpus",
+        "--add-host",
+        "--cap-add",
+        "--cap-drop",
+        "--security-opt",
+        "--device",
+        "--dns",
+        "--tmpfs",
+        "--ulimit",
+        "--restart",
+        "--pull",
+        "--gpus",
+        "--shm-size",
+        "--runtime",
+    ];
+    const BOOL: &[&str] = &[
+        "--rm",
+        "--init",
+        "--interactive",
+        "--tty",
+        "--detach",
+        "--read-only",
+        "--privileged",
+        "--quiet",
+    ];
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if !a.starts_with('-') {
+            return Some(a);
+        }
+        let short_bool =
+            a.len() > 1 && !a.starts_with("--") && a[1..].chars().all(|c| "itdq".contains(c));
+        if VALUE.contains(&a) {
+            i += 2;
+        } else if a.contains('=') || BOOL.contains(&a) || short_bool {
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    None
 }
 
 fn unpinned_runner(command: &str, args: &[String]) -> Option<String> {
@@ -931,6 +1005,34 @@ fn unpinned_runner_depth(command: &str, args: &[String], depth: usize) -> Option
         }
         _ => {}
     }
+    // Global flags may precede the subcommand (`npm --yes exec`).
+    let args = if matches!(
+        base.as_str(),
+        "npm" | "pnpm" | "yarn" | "bun" | "deno" | "pipx" | "uv" | "docker" | "podman"
+    ) {
+        skip_wrapper_flags(
+            args,
+            &[
+                "--context",
+                "--host",
+                "-H",
+                "--config",
+                "--prefix",
+                "--dir",
+                "-C",
+                "--filter",
+                "--cwd",
+                "--directory",
+                "--cache",
+                "--registry",
+                "--project",
+                "--log-level",
+                "-l",
+            ],
+        )
+    } else {
+        args
+    };
     let sub = args.first().map(String::as_str).unwrap_or("");
     let (runner, rest): (String, &[String]) = match (base.as_str(), sub) {
         ("npx" | "bunx" | "uvx", _) => (base.clone(), args),
@@ -948,6 +1050,12 @@ fn unpinned_runner_depth(command: &str, args: &[String], depth: usize) -> Option
     // Every fetched-code spec must be pinned: --with, --package/-p
     // and --from may each repeat, and one unpinned spec among pinned
     // ones still fetches unpinned code.
+    if matches!(base.as_str(), "docker" | "podman") {
+        return match docker_image(rest) {
+            Some(image) if is_exactly_pinned(image) => None,
+            _ => Some(runner),
+        };
+    }
     let mut saw_package_spec = false;
     for (i, a) in rest.iter().enumerate() {
         for flag in ["--with", "--package", "-p", "--from"] {
@@ -1044,6 +1152,36 @@ fn mark_disabled(findings: &mut [Finding]) {
     }
 }
 
+/// Server maps at any depth, e.g. `projects.<dir>.mcpServers`.
+fn nested_server_maps<'a>(
+    value: &'a serde_json::Value,
+    out: &mut Vec<&'a serde_json::Map<String, serde_json::Value>>,
+) {
+    match value {
+        serde_json::Value::Object(object) => {
+            for (key, child) in object {
+                if matches!(
+                    key.as_str(),
+                    "mcpServers" | "mcp_servers" | "context_servers"
+                ) {
+                    if let Some(map) = child.as_object() {
+                        if !out.iter().any(|seen| std::ptr::eq(*seen, map)) {
+                            out.push(map);
+                        }
+                    }
+                }
+                nested_server_maps(child, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                nested_server_maps(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn parse_mcp_json(rel: &str, text: &str) -> (Vec<McpServer>, Vec<Finding>, bool) {
     let mut findings = Vec::new();
     let cleaned = strip_jsonc(text);
@@ -1085,6 +1223,7 @@ fn parse_mcp_json(rel: &str, text: &str) -> (Vec<McpServer>, Vec<Finding>, bool)
             }
         }
     }
+    nested_server_maps(&value, &mut maps);
     if maps.is_empty() {
         return (Vec::new(), findings, true);
     }
@@ -1213,6 +1352,58 @@ type McpDraft = (
     bool,
 );
 
+/// Drop a trailing `# comment` that is not inside a quoted string.
+fn strip_inline_comment(line: &str) -> &str {
+    let (mut quote, mut escaped, mut prev) = (None::<char>, false, ' ');
+    for (i, c) in line.char_indices() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None if (c == '"' || c == '\'') && !prev.is_alphanumeric() => quote = Some(c),
+            None if c == '#' && (prev.is_whitespace() || matches!(prev, ']' | '"' | '\'')) => {
+                return line[..i].trim_end();
+            }
+            None => {}
+        }
+        prev = c;
+    }
+    line
+}
+
+/// Comment-free lines, with a TOML `key = [` array joined onto one line.
+fn logical_lines(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pending: Option<String> = None;
+    for line in text.lines() {
+        let line = strip_inline_comment(line);
+        if let Some(mut joined) = pending.take() {
+            joined.push(' ');
+            joined.push_str(line.trim());
+            if line.trim_end().ends_with(']') {
+                out.push(joined);
+            } else {
+                pending = Some(joined);
+            }
+        } else if line
+            .split_once('=')
+            .is_some_and(|(_, v)| v.trim_start().starts_with('[') && !v.trim_end().ends_with(']'))
+        {
+            pending = Some(line.to_string());
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    out.extend(pending);
+    out
+}
+
 fn parse_mcp_text(rel: &str, text: &str) -> (Vec<McpServer>, Vec<Finding>) {
     let mut servers = Vec::new();
     let mut findings = Vec::new();
@@ -1243,8 +1434,24 @@ fn parse_mcp_text(rel: &str, text: &str) -> (Vec<McpServer>, Vec<Finding>) {
                 }
             }
         };
-    for line in text.lines() {
+    for line in &logical_lines(text) {
         let t = line.trim();
+        // Inline tables, dotted keys and spaced headers are not parsed:
+        // say so instead of skipping the server silently.
+        if (t.starts_with("mcp_servers") && t.contains('='))
+            || (t.starts_with('[') && t.contains("mcp_servers") && !t.starts_with("[mcp_servers."))
+        {
+            findings.push(Finding {
+                rule: "mcp.unparseable".into(),
+                severity: Severity::High,
+                path: rel.into(),
+                line: 1,
+                message: "Unsupported TOML form for mcp_servers; refusing to treat it as clean"
+                    .into(),
+                snippet: String::new(),
+                disabled: false,
+            });
+        }
         // TOML [mcp_servers.name] and [mcp_servers.name.env]
         if let Some(rest) = t
             .strip_prefix("[mcp_servers.")
@@ -1778,6 +1985,9 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
     let mut decoder = StreamDecoder::new();
     let mut scanner: Option<StreamScanner> = None;
     let mut textual: Option<bool> = None;
+    // A UTF-16 BOM does not make an interpreter read the file as UTF-16,
+    // so such files are also scanned as the raw bytes.
+    let mut shadow: Option<(StreamScanner, StreamDecoder)> = None;
     let mut total_read: u64 = 0;
     let mut buf = [0u8; 65536];
     loop {
@@ -1795,12 +2005,26 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
             textual = Some(ext_textual || looks_textual(&buf[..n]));
             if textual == Some(true) {
                 scanner = Some(StreamScanner::new(&rel));
+                if buf.starts_with(&[0xff, 0xfe]) || buf.starts_with(&[0xfe, 0xff]) {
+                    let mut raw = StreamDecoder::new();
+                    raw.encoding = Some(Encoding::Utf8);
+                    shadow = Some((StreamScanner::new(&rel), raw));
+                }
             }
         }
         if let Some(scanner) = scanner.as_mut() {
             let text = decoder.feed(&buf[..n], false);
             scanner.feed(&text, &mut stream_findings, &mut limiter);
         }
+        if let Some((scanner, raw)) = shadow.as_mut() {
+            let text = raw.feed(&buf[..n], false);
+            scanner.feed(&text, &mut stream_findings, &mut limiter);
+        }
+    }
+    if let Some((scanner, raw)) = shadow.as_mut() {
+        let text = raw.feed(&[], true);
+        scanner.feed(&text, &mut stream_findings, &mut limiter);
+        scanner.finish(&mut stream_findings, &mut limiter);
     }
     if let Some(scanner) = scanner.as_mut() {
         let text = decoder.feed(&[], true);
@@ -1816,6 +2040,12 @@ fn scan_file(ctx: &mut Ctx, root: &Path, path: &Path) -> std::io::Result<()> {
     let textual = textual.unwrap_or(ext_textual);
 
     let mut file_findings: Vec<Finding> = stream_findings;
+    if shadow.is_some() {
+        // The decoded and raw-byte passes can both report the same
+        // line of a genuine UTF-16 file; keep the first (decoded).
+        let mut seen = std::collections::HashSet::new();
+        file_findings.retain(|f| seen.insert((f.rule.clone(), f.line)));
+    }
     if textual {
         let text = decode(&collected);
         if entry.kind == EntryKind::Skill {

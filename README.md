@@ -377,7 +377,7 @@ cargo test --locked
 
 Rust, four dependencies (`serde`, `serde_json`, `sha2`,
 `ed25519-dalek`). Works fully offline; key generation reads
-`/dev/urandom`. The test suite currently has 126 tests, and the
+`/dev/urandom`. The test suite currently has 135 tests, and the
 release binary is about 1.1 MiB (1,204,488 bytes measured on Linux
 x86_64; the exact size varies by platform and toolchain). The CI
 workflow in `.github/workflows/ci.yml` is configured to run

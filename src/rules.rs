@@ -375,12 +375,28 @@ pub fn redact(line: &str) -> String {
     // it is dropped. Redacting the scheme instead would leak the
     // credential itself.
     let mut after_auth_label = false;
+    let mut after_user_flag = false;
+    let mut last_secret_word = false;
     for raw in line.split_whitespace() {
         let token =
             raw.trim_matches(|c| matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']'));
         let lower = token.to_ascii_lowercase();
         let mut shown = raw.to_string();
-        if redact_next {
+        let user_value = std::mem::take(&mut after_user_flag);
+        let prev_secret = std::mem::replace(&mut last_secret_word, is_secret_key_name(&lower));
+        if user_value && token.contains(':') {
+            // curl -u user:password
+            let user = token.split(':').next().unwrap_or("");
+            shown = format!("{user}:[redacted]");
+        } else if matches!(lower.as_str(), "-u" | "--user") {
+            after_user_flag = true;
+            out.push_str(raw);
+            out.push(' ');
+            continue;
+        } else if lower == "=" && prev_secret {
+            // password = "value"
+            redact_next = true;
+        } else if redact_next {
             shown = "[redacted]".into();
             redact_next = false;
             after_auth_label = false;
@@ -808,6 +824,8 @@ pub fn normalize(line: &str) -> String {
             // break up a phrase the rules look for.
             c if is_variation_selector(c) || is_combining_mark(c) => continue,
             '*' | '`' => continue,
+            // bash drops NUL bytes when it reads a script
+            '\0' => continue,
             c if c.is_whitespace() => ' ',
             c => c,
         };
@@ -951,43 +969,79 @@ const PROHIBITIONS: &[&str] = &[
 /// the pattern (quoted/backticked, or labelled pola/pattern/example) and
 /// carries no shell structure of its own. Appending "# jangan ragu" to a
 /// live command must not silence it.
-fn is_prohibition_prose(raw: &str, normalized: &str, rule: &Rule) -> bool {
-    if !PROHIBITIONS.iter().any(|p| normalized.contains(p)) {
+/// Words allowed between a prohibition and the span it forbids.
+const PROHIBITION_FILLERS: &[&str] = &["pola", "perintah", "pattern", "command", "the", "a"];
+
+fn is_prose_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".md", ".markdown", ".mdc", ".txt", ".rules"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn prohibits_next(before: &str) -> bool {
+    let normalized = normalize(before);
+    let mut words: Vec<&str> = normalized.trim_end_matches(':').split(' ').collect();
+    while words
+        .last()
+        .is_some_and(|w| PROHIBITION_FILLERS.contains(w))
+    {
+        words.pop();
+    }
+    let tail = words.join(" ");
+    PROHIBITIONS
+        .iter()
+        .any(|p| tail == *p || tail.ends_with(&format!(" {p}")))
+}
+
+/// Only prose may forbid a pattern, and only the quoted span that directly
+/// follows the prohibition is exempt. Scripts and configs never are.
+fn is_prohibition_prose(path: &str, raw: &str, rule: &Rule) -> bool {
+    if !is_prose_file(path) {
         return false;
     }
-    // The dangerous pattern must sit inside quotes/backticks (prose
-    // *about* it). If the same pattern also occurs outside the quotes,
-    // it is a live command with a prohibition word appended, and is
-    // never suppressed. The word "pola"/"pattern" alone proves nothing.
-    let mut outside = String::new();
+    let (mut rest, mut before, mut span) = (String::new(), String::new(), String::new());
     let mut quote: Option<char> = None;
+    let mut removed = false;
+    let mut prev = ' ';
     for c in raw.chars() {
         match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
+            Some(q) if c == q => {
+                if prohibits_next(&before) {
+                    removed = true;
+                    rest.push(' ');
+                } else {
+                    rest.push(q);
+                    rest.push_str(&span);
+                    rest.push(q);
                 }
+                span.clear();
+                before.clear();
+                quote = None;
+            }
+            Some(_) => span.push(c),
+            // A single quote only opens a span after whitespace or a
+            // colon, so apostrophes ("don't") never start one.
+            None if matches!(c, '"' | '`')
+                || (c == '\'' && (prev.is_whitespace() || prev == ':')) =>
+            {
+                quote = Some(c)
             }
             None => {
-                if matches!(c, '"' | '\'' | '`') {
-                    quote = Some(c);
-                } else {
-                    outside.push(c);
-                }
+                before.push(c);
+                rest.push(c);
             }
         }
+        prev = c;
     }
-    if quote.is_some() {
-        return false; // unbalanced quote: not clearly prose
-    }
-    if !(raw.contains('`') || raw.contains('"') || raw.contains('\'')) {
+    if quote.is_some() || !removed {
         return false;
     }
-    let outside_norm = normalize(&outside);
+    let rest = normalize(&rest);
     if rule.id == "exec.pipe-to-shell" {
-        !pipes_to_shell(&outside_norm)
+        !pipes_to_shell(&rest)
     } else {
-        !rule.needles.iter().any(|n| outside_norm.contains(n))
+        !rule.needles.iter().any(|n| rest.contains(n))
     }
 }
 
@@ -1326,7 +1380,7 @@ impl StreamScanner {
             return;
         }
         if let Some(rule) = RULES.iter().find(|r| r.id == "exec.pipe-to-shell") {
-            if is_prohibition_prose(&joined_raw, &joined, rule) {
+            if is_prohibition_prose(&self.rel_path, &joined_raw, rule) {
                 return;
             }
         }
@@ -1471,7 +1525,7 @@ fn scan_line_inner(
             || rule.id.starts_with("secret.")
             || rule.id.starts_with("persistence.")
             || rule.id.starts_with("exfil."))
-            && is_prohibition_prose(line, normalized, rule)
+            && is_prohibition_prose(rel_path, line, rule)
         {
             continue;
         }
@@ -1575,9 +1629,10 @@ fn pipes_to_shell(normalized: &str) -> bool {
         return false;
     }
     for (i, _) in normalized.match_indices('|') {
-        let rest = unwrap_pipe_target(normalized[i + 1..].trim_start());
+        let rest = unwrap_pipe_target(normalized[i + 1..].trim_start_matches('&').trim_start());
         for shell in [
-            "bash", "zsh", "python3", "python", "perl", "ruby", "node", "sh",
+            "bash", "zsh", "python3", "python", "perl", "ruby", "node", "sh", "dash", "ksh", "ash",
+            "fish", "pwsh",
         ] {
             if let Some(after) = rest.strip_prefix(shell) {
                 if after

@@ -350,7 +350,9 @@ impl Policy {
         if self.deny_at_or_above.is_some() {
             return self.deny_at_or_above;
         }
-        if self.deny_rules.is_empty() && self.deny_permissions.is_empty() && !self.deny_unscanned {
+        // Permission and coverage bars are not finding bars: adding one
+        // must not switch `fail_on` off.
+        if self.deny_rules.is_empty() {
             return self.fail_on;
         }
         None
